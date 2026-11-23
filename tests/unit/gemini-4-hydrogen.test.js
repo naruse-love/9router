@@ -4,7 +4,7 @@ import { createRequire } from "module";
 vi.mock("@/lib/network/connectionProxy", () => ({ resolveConnectionProxyConfig: vi.fn() }));
 vi.mock("open-sse/services/usage/google.js", () => ({ getAntigravityUsage: vi.fn() }));
 
-import { getModelUpstreamId, isValidModel } from "../../open-sse/config/providerModels.js";
+import { getModelsByProviderId, getModelUpstreamId, isValidModel } from "../../open-sse/config/providerModels.js";
 import { AntigravityExecutor } from "../../open-sse/executors/antigravity.js";
 import { getCapabilitiesForModel, isGemini4Model } from "../../open-sse/providers/capabilities.js";
 import { getPricingForModel } from "../../open-sse/providers/pricing.js";
@@ -24,17 +24,28 @@ describe("Gemini 4 Hydrogen registry", () => {
     expect(isValidModel("gemini", "gemini-4-hydrogen")).toBe(true);
   });
 
-  it.each(AG_TIERS)("registers the Antigravity %s tier and the bare alias", (tier) => {
-    expect(isValidModel("ag", `gemini-4-hydrogen-${tier}`)).toBe(true);
+  it("registers tiered variants and bare alias in antigravity registry", () => {
+    const ids = getModelsByProviderId("antigravity").map((m) => m.id);
+    expect(ids).toContain("gemini-4-hydrogen-xhigh");
+    expect(ids).toContain("gemini-4-hydrogen-high");
+    expect(ids).toContain("gemini-4-hydrogen-medium");
+    expect(ids).toContain("gemini-4-hydrogen-low");
+    expect(ids).toContain("gemini-4-hydrogen");
     expect(isValidModel("ag", "gemini-4-hydrogen")).toBe(true);
+    for (const tier of AG_TIERS) {
+      expect(isValidModel("ag", `gemini-4-hydrogen-${tier}`)).toBe(true);
+    }
   });
 });
 
 describe("Gemini 4 Hydrogen capabilities", () => {
   it.each([
     ["gemini", "gemini-4-hydrogen"],
-    ["antigravity", "gemini-4-hydrogen-high"],
+    ["antigravity", "gemini-4-hydrogen"],
     ["antigravity", "gemini-4-hydrogen-xhigh"],
+    ["antigravity", "gemini-4-hydrogen-high"],
+    ["antigravity", "gemini-4-hydrogen-medium"],
+    ["antigravity", "gemini-4-hydrogen-low"],
   ])("declares always-on level reasoning and multimodal input on %s/%s", (provider, model) => {
     const caps = getCapabilitiesForModel(provider, model);
     expect(caps).toMatchObject({
@@ -48,11 +59,16 @@ describe("Gemini 4 Hydrogen capabilities", () => {
       contextWindow: 1048576,
       maxOutput: 65536,
     });
+    if (provider === "antigravity") {
+      expect(caps.search).toBe(true);
+    }
     expect(getThinkingLevels(provider, model)).toEqual(["low", "medium", "high", "xhigh"]);
+    expect(isGemini4Model(model)).toBe(true);
   });
 
   it("keeps Carbon/Argon on low/medium/high (no xhigh)", () => {
     expect(getThinkingLevels("gemini", "gemini-4-argon")).toEqual(["low", "medium", "high"]);
+    expect(getThinkingLevels("antigravity", "gemini-4-carbon")).toEqual(["low", "medium", "high"]);
     expect(getThinkingLevels("antigravity", "gemini-4-carbon-high")).toEqual(["low", "medium", "high"]);
   });
 
@@ -141,10 +157,13 @@ describe("Gemini 4 Hydrogen Antigravity tiers", () => {
   });
 
   it.each([
+    [{}, "gemini-4-hydrogen-high(high)"],
+    [{ reasoning_effort: "high" }, "gemini-4-hydrogen-high(high)"],
     [{ reasoning_effort: "xhigh" }, "gemini-4-hydrogen-xhigh(xhigh)"],
     [{ reasoning_effort: "max" }, "gemini-4-hydrogen-xhigh(xhigh)"],
     [{ reasoning: { effort: "xhigh" } }, "gemini-4-hydrogen-xhigh(xhigh)"],
     [{ reasoning_effort: "medium" }, "gemini-4-hydrogen-medium(medium)"],
+    [{ reasoning_effort: "low" }, "gemini-4-hydrogen-low(low)"],
     [{ reasoning_effort: "minimal" }, "gemini-4-hydrogen-low(low)"],
   ])("picks the tier from client effort %j", (clientBody, expected) => {
     expect(getModelUpstreamId("ag", "gemini-4-hydrogen", clientBody)).toBe(expected);
@@ -157,6 +176,22 @@ describe("Gemini 4 Hydrogen Antigravity tiers", () => {
   it("keeps collapsing xhigh to high for families without an xhigh tier", () => {
     expect(getModelUpstreamId("ag", "gemini-4-carbon", { reasoning_effort: "xhigh" })).toBe("gemini-4-carbon-high(high)");
     expect(getModelUpstreamId("ag", "gemini-3.8-flash", { reasoning_effort: "max" })).toBe("gemini-3.8-flash-high(high)");
+  });
+
+  it("clamps xhigh to high on Carbon, which has no xhigh tier", () => {
+    const body = {
+      model: "gemini-4-carbon",
+      request: {
+        contents: [{ role: "user", parts: [{ text: "hello" }] }],
+        generationConfig: {},
+      },
+      reasoning_effort: "xhigh",
+    };
+    applyThinking("antigravity", "gemini-4-carbon", body, "antigravity");
+    expect(body.request.generationConfig.thinkingConfig).toEqual({
+      thinkingLevel: "high",
+      includeThoughts: true,
+    });
   });
 
   it("does not reroute standalone -xhigh ids on other providers", () => {
@@ -173,7 +208,10 @@ describe("Gemini 4 Hydrogen pricing", () => {
 
   it.each([
     ["gemini", "gemini-4-hydrogen"],
+    ["antigravity", "gemini-4-hydrogen"],
     ["antigravity", "gemini-4-hydrogen-xhigh"],
+    ["antigravity", "gemini-4-hydrogen-high"],
+    ["antigravity", "gemini-4-hydrogen-medium"],
     ["antigravity", "gemini-4-hydrogen-low"],
   ])("bills %s/%s at the Hydrogen rate", (provider, model) => {
     expect(getPricingForModel(provider, model)).toEqual(HYDROGEN);
@@ -186,12 +224,16 @@ describe("Gemini 4 Hydrogen pricing", () => {
 
 describe("Gemini 4 Hydrogen Antigravity quota", () => {
   it("shares the main Gemini quota bucket", () => {
+    expect(getAntigravityModelFamily("gemini-4-hydrogen")).toBe("gemini");
     expect(getAntigravityModelFamily("gemini-4-hydrogen-xhigh")).toBe("gemini");
   });
 
   it("resolves the bare id to the high tier's per-model quota", () => {
-    const high = { remainingPercentage: 40 };
-    expect(getAntigravityModelQuota({ "gemini-4-hydrogen-high": high }, "gemini-4-hydrogen")).toBe(high);
+    const quotas = {
+      "gemini-4-hydrogen-high": { remainingPercentage: 80, resetAt: "2026-11-15T00:00:00Z" },
+      gemini_session: { remainingPercentage: 90, resetAt: "2026-11-14T12:00:00Z" },
+    };
+    expect(getAntigravityModelQuota(quotas, "gemini-4-hydrogen")).toEqual(quotas["gemini-4-hydrogen-high"]);
   });
 });
 
