@@ -135,15 +135,17 @@ export default function PxpipeClient() {
       <Card className="p-4">
         <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
           <h3 className="min-w-0 font-medium">Token savings (estimated)</h3>
-          <div className="flex max-w-full items-center gap-1 overflow-x-auto rounded-lg border border-border bg-bg-subtle p-1">
+          <div className="flex max-w-full items-center gap-1 overflow-x-auto rounded-full lg-inset p-1">
             {WINDOW_TABS.map((tab) => (
               <button
                 key={tab.id}
+                type="button"
+                aria-pressed={windowId === tab.id}
                 onClick={() => setWindowId(tab.id)}
-                className={`shrink-0 rounded-md px-3 py-1 text-xs font-medium transition-colors ${
+                className={`shrink-0 rounded-full px-3 py-1 text-xs font-medium transition-colors ${
                   windowId === tab.id
-                    ? "bg-primary text-white shadow-sm"
-                    : "text-text-muted hover:text-text hover:bg-bg-hover"
+                    ? "bg-[#e56a4a] text-white shadow-sm"
+                    : "text-text-muted hover:text-text-main hover:bg-surface-2"
                 }`}
               >
                 {tab.label}
@@ -184,15 +186,26 @@ export default function PxpipeClient() {
             <AreaChart data={stats.timeline} margin={{ top: 4, right: 8, left: 0, bottom: 0 }}>
               <defs>
                 <linearGradient id="gradPxpipe" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="5%" stopColor="#10b981" stopOpacity={0.25} />
-                  <stop offset="95%" stopColor="#10b981" stopOpacity={0} />
+                  <stop offset="5%" stopColor="var(--color-success)" stopOpacity={0.25} />
+                  <stop offset="95%" stopColor="var(--color-success)" stopOpacity={0} />
                 </linearGradient>
               </defs>
-              <CartesianGrid strokeDasharray="3 3" strokeOpacity={0.2} />
-              <XAxis dataKey="date" tick={{ fontSize: 11 }} tickFormatter={(d) => d.slice(5)} />
-              <YAxis tick={{ fontSize: 11 }} tickFormatter={fmtTokens} width={48} />
-              <Tooltip formatter={(v) => [fmtTokens(v), "Tokens saved"]} labelFormatter={(d) => d} />
-              <Area type="monotone" dataKey="tokensSavedEst" stroke="#10b981" fill="url(#gradPxpipe)" strokeWidth={2} />
+              <CartesianGrid stroke="var(--color-border)" strokeDasharray="3 3" strokeOpacity={0.6} />
+              <XAxis dataKey="date" tick={{ fontSize: 11, fill: "currentColor", fillOpacity: 0.6 }} tickLine={false} axisLine={false} tickFormatter={(d) => d.slice(5)} />
+              <YAxis tick={{ fontSize: 11, fill: "currentColor", fillOpacity: 0.6 }} tickLine={false} axisLine={false} tickFormatter={fmtTokens} width={48} />
+              <Tooltip
+                contentStyle={{
+                  backgroundColor: "var(--color-surface)",
+                  border: "1px solid var(--color-border)",
+                  borderRadius: "12px",
+                  boxShadow: "var(--lg-shadow)",
+                  fontSize: "12px",
+                  color: "var(--color-text-main)",
+                }}
+                formatter={(v) => [fmtTokens(v), "Tokens saved"]}
+                labelFormatter={(d) => d}
+              />
+              <Area type="monotone" dataKey="tokensSavedEst" stroke="var(--color-success)" fill="url(#gradPxpipe)" strokeWidth={2} isAnimationActive={false} />
             </AreaChart>
           </ResponsiveContainer>
         ) : (
