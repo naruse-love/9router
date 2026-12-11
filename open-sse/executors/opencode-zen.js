@@ -1,7 +1,16 @@
 import crypto from "node:crypto";
 import { DefaultExecutor } from "./default.js";
+import { PROVIDERS } from "../config/providers.js";
 import { resolveSessionId } from "../utils/sessionManager.js";
 import { isMuseSparkModel, isOpencodeFreeTierModel } from "../providers/models/helpers.js";
+import {
+  buildOpencodeUrl,
+  buildOpencodeHeaders,
+  transformOpencodeRequest,
+  prepareOpencodeCredentials,
+  createOpencodeDirectFetch,
+  executeWithOpencodeRetry,
+} from "./opencode.js";
 import {
   normalizeResponsesInput,
   clampResponsesCallId,
@@ -239,6 +248,9 @@ export class OpenCodeZenExecutor extends DefaultExecutor {
   }
 
   buildUrl(model, stream, urlIndex = 0, credentials = null) {
+    if (isOpencodeFreeTierModel(model)) {
+      return buildOpencodeUrl("https://opencode.ai", model);
+    }
     // Muse Spark lives on /responses even when a stale runtimeTransport leaks in.
     if (isResponsesModel(model)) return RESPONSES_BASE_URL;
     return super.buildUrl(model, stream, urlIndex, credentials);
@@ -246,6 +258,12 @@ export class OpenCodeZenExecutor extends DefaultExecutor {
 
   prepareRequestCredentials({ body, credentials, providerSessionId, clientTool } = {}) {
     const sourceCredentials = credentials || {};
+    const prepared = prepareOpencodeCredentials({
+      body,
+      credentials: sourceCredentials,
+      providerSessionId,
+      clientTool,
+    });
     const native = nativeSession(sourceCredentials.rawHeaders);
     const resolved = normalizeSession(providerSessionId) || resolveSessionId({
       headers: sourceCredentials.rawHeaders,
@@ -255,17 +273,34 @@ export class OpenCodeZenExecutor extends DefaultExecutor {
     });
 
     return {
-      ...sourceCredentials,
-      [SESSION_FIELD]: native || translatedSession(resolved, clientTool),
+      ...prepared,
+      [SESSION_FIELD]: native || prepared._opencodeSession || translatedSession(resolved, clientTool),
     };
   }
 
   async execute(args) {
     const credentials = this.prepareRequestCredentials(args);
+    const model = args?.model || args?.body?.model;
+    if (isOpencodeFreeTierModel(model)) {
+      const directFetch = createOpencodeDirectFetch();
+      const run = () => super.execute({ ...args, credentials, directFetch });
+      return executeWithOpencodeRetry(run, credentials[SESSION_FIELD], args);
+    }
     return super.execute({ ...args, credentials });
   }
 
   buildHeaders(credentials, stream = true, url, model) {
+    if (isOpencodeFreeTierModel(model)) {
+      return buildOpencodeHeaders(
+        {
+          ...(credentials || {}),
+          _opencodeSession: credentials?._opencodeSession || credentials?.[SESSION_FIELD],
+        },
+        stream,
+        url,
+        { prepareFallback: () => this.prepareRequestCredentials({ credentials }) }
+      );
+    }
     const headers = super.buildHeaders(credentials || {}, stream, url, model);
     const raw = credentials?.rawHeaders || {};
     const lower = {};
@@ -282,18 +317,22 @@ export class OpenCodeZenExecutor extends DefaultExecutor {
       const fallback = this.prepareRequestCredentials({ credentials });
       headers[SESSION_HEADER] = fallback[SESSION_FIELD];
     }
-    if (isOpencodeFreeTierModel(model)) {
-      // Free-tier models are gated behind the attested free-tier identity even
-      // on the keyed lane: a real oc_sk_* key answers 403 FreeTierError, while
-      // `Bearer public` + session/request ids succeed. Paid models keep the
-      // connection key untouched.
-      headers["Authorization"] = "Bearer public";
-      headers["x-opencode-request"] = generateRequestId();
-    }
     return headers;
   }
 
   transformRequest(model, body, stream, credentials) {
+    if (isOpencodeFreeTierModel(model || body?.model)) {
+      return transformOpencodeRequest({
+        provider: "opencode",
+        config: PROVIDERS.opencode,
+        model,
+        body,
+        credentials: {
+          ...(credentials || {}),
+          _opencodeSession: credentials?._opencodeSession || credentials?.[SESSION_FIELD],
+        },
+      });
+    }
     const out = super.transformRequest(model, body);
     // Free-tier gate: upstream 403s stream:false even when everything else is valid.
     if (out && typeof out === "object") out.stream = true;

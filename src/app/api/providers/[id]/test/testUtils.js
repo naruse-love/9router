@@ -919,7 +919,11 @@ async function testApiKeyConnection(connection, effectiveProxy = null) {
       }
       case "opencode": {
         const res = await fetchWithConnectionProxy("https://opencode.ai/zen/v1/models", {
-          headers: { Authorization: "Bearer public", "User-Agent": "opencode/1.18.31" },
+          headers: {
+            Authorization: "Bearer public",
+            "User-Agent": "opencode/dev/0.0.0-dev-202610272228/opencode",
+            "x-opencode-client": "opencode",
+          },
         }, effectiveProxy);
         return { valid: res.ok, error: res.ok ? null : "OpenCode free tier unavailable" };
       }

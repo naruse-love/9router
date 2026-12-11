@@ -59,28 +59,46 @@ describe("isOpencodeFreeTierModel", () => {
 });
 
 describe("OpenCodeZenExecutor free-tier auth", () => {
-  it("sends Bearer public + session + request ids for free-tier models", () => {
+  it("sends v2 Bearer public + session + req_ + project headers and /inference/v1 URL for free-tier models", () => {
+    const executor = new OpenCodeZenExecutor();
     const headers = headersFor("mimo-v2.6-flash-free");
     expect(headers["Authorization"]).toBe("Bearer public");
     expect(headers["x-opencode-session"]).toMatch(OPENCODE_SESSION_RE);
-    expect(headers["x-opencode-request"]).toMatch(/^msg_[0-9a-f]{12}[0-9A-Za-z]{14}$/);
-    expect(headers["x-opencode-client"]).toBe("desktop");
-    expect(headers["User-Agent"]).toMatch(/opencode\/\d+\.\d+/i);
+    expect(headers["x-opencode-session-id"]).toBe(headers["x-opencode-session"]);
+    expect(headers["x-session-affinity"]).toBe(headers["x-opencode-session"]);
+    expect(headers["x-session-id"]).toBe(headers["x-opencode-session"]);
+    expect(headers["x-opencode-request"]).toMatch(/^req_[0-9a-f]{24}$/);
+    expect(headers["x-opencode-project"]).toMatch(/^[0-9a-f]{40}$/);
+    expect(headers["x-opencode-client"]).toBe("opencode");
+    expect(headers["User-Agent"]).toBe("opencode/dev/0.0.0-dev-202610272228/opencode");
+    expect(executor.buildUrl("mimo-v2.6-flash-free")).toBe("https://opencode.ai/inference/v1/chat/completions");
+
+    const transformed = executor.transformRequest("mimo-v2.6-flash-free", {
+      messages: [{ role: "user", content: "hi" }],
+    }, false, { _opencodeZenSession: headers["x-opencode-session"] });
+    expect(transformed.stream).toBe(true);
+    expect(transformed.prompt_cache_key).toBe(headers["x-opencode-session"]);
+    expect(transformed.tools.map((t) => t.function?.name)).toEqual(["read", "shell"]);
+    expect(transformed.messages[0].content).toContain("<env>");
   });
 
   it("does the same for responses-endpoint free models", () => {
+    const executor = new OpenCodeZenExecutor();
     const headers = headersFor(
       "muse-spark-1.3-contributor-free",
       {},
     );
     expect(headers["Authorization"]).toBe("Bearer public");
-    expect(headers["x-opencode-request"]).toMatch(/^msg_/);
+    expect(headers["x-opencode-request"]).toMatch(/^req_[0-9a-f]{24}$/);
+    expect(executor.buildUrl("muse-spark-1.3-contributor-free")).toBe("https://opencode.ai/inference/v1/responses");
   });
 
-  it("keeps the connection key for paid models", () => {
+  it("keeps the connection key and /zen/v1 URL for paid models", () => {
+    const executor = new OpenCodeZenExecutor();
     const headers = headersFor("big-pickle");
     expect(headers["Authorization"]).toBe("Bearer oc_sk_test_key");
     expect(headers["x-opencode-request"]).toBeUndefined();
     expect(headers["x-opencode-session"]).toMatch(OPENCODE_SESSION_RE);
+    expect(executor.buildUrl("big-pickle")).toBe("https://opencode.ai/zen/v1/chat/completions");
   });
 });

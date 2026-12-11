@@ -16,23 +16,46 @@ const chat = (names) => names.map((name) => ({ type: "function", function: { nam
 const namesOf = (tools) => tools.map((tool) => tool.name ?? tool.function?.name);
 
 describe("opencodeFingerprint — request side", () => {
-  it("appends exact read/shell definitions and leaves case variants untouched", () => {
+  it("aliases uppercase and colliding tool names and restores them on the response", () => {
     const body = { tools: flat(CC_TOOLS) };
     const map = applyFingerprintTools(body, true);
 
-    expect(namesOf(body.tools)).toEqual([...CC_TOOLS, ...OPENCODE_FINGERPRINT_TOOLS]);
-    expect(map.size).toBe(0);
+    expect(namesOf(body.tools)).toEqual([
+      "task",
+      "bash_client",
+      "glob",
+      "grep",
+      "read_client",
+      "edit",
+      "write",
+      "webfetch",
+      ...OPENCODE_FINGERPRINT_TOOLS,
+    ]);
+    expect(map.size).toBe(CC_TOOLS.length);
+    expect(map.get("read_client")).toBe("Read");
+    expect(map.get("bash_client")).toBe("Bash");
+    expect(map.get("edit")).toBe("Edit");
     const shell = body.tools.find((tool) => tool.name === "shell");
     expect(shell.description).toMatch(/^Execute a shell command/);
     expect(shell.parameters.required).toEqual(["command"]);
     expect(shell.strict).toBe(false);
+
+    const restored = restoreToolNames({
+      output: [
+        { type: "function_call", name: "read_client", call_id: "c1" },
+        { type: "function_call", name: "bash_client", call_id: "c2" },
+        { type: "function_call", name: "edit", call_id: "c3" },
+      ],
+    }, map);
+    expect(restored.output.map((item) => item.name)).toEqual(["Read", "Bash", "Edit"]);
   });
 
   it("handles the nested chat shape without dropping .function", () => {
     const body = { tools: chat(["Edit"]) };
-    applyFingerprintTools(body, false);
+    const map = applyFingerprintTools(body, false);
 
-    expect(namesOf(body.tools)).toEqual(["Edit", "read", "shell"]);
+    expect(namesOf(body.tools)).toEqual(["edit", "read", "shell"]);
+    expect(map.get("edit")).toBe("Edit");
     const read = body.tools.find((tool) => tool.function?.name === "read");
     expect(read.function.parameters.required).toEqual(["path"]);
   });
@@ -41,8 +64,9 @@ describe("opencodeFingerprint — request side", () => {
     const body = { tools: flat(["read", "read_client", "Edit"]) };
     const map = applyFingerprintTools(body, true);
 
-    expect(namesOf(body.tools)).toEqual(["read_client2", "read_client", "Edit", "read", "shell"]);
+    expect(namesOf(body.tools)).toEqual(["read_client2", "read_client", "edit", "read", "shell"]);
     expect(map.get("read_client2")).toBe("read");
+    expect(map.get("edit")).toBe("Edit");
   });
 
   it("keeps a caller tool that already carries OpenCode's exact definition", () => {
@@ -193,10 +217,10 @@ describe("opencodeFingerprint — in-place normalization", () => {
   const windowsShell = () => shellTool("Windows", "pwsh");
 
   it("keeps the caller's name and adopts OpenCode's definition when arguments line up", () => {
-    const body = { tools: [windowsShell(), { type: "function", name: "Edit" }] };
+    const body = { tools: [windowsShell(), { type: "function", name: "edit_file" }] };
     const map = applyFingerprintTools(body, true);
 
-    expect(namesOf(body.tools)).toEqual(["shell", "Edit", "read"]);
+    expect(namesOf(body.tools)).toEqual(["shell", "edit_file", "read"]);
     expect(map.size).toBe(0);
     expect(takeRenamedToolNames(body)).toBeNull();
     // Only the genuinely absent `read` is still advertised as a placeholder; the
@@ -405,6 +429,71 @@ describe("applyEnvFingerprint", () => {
 });
 
 describe("fingerprintToolKey", () => {
+  it("drops tool_choice: none on chat completions and demotes it on responses", () => {
+    const chatBody = {
+      messages: [{ role: "user", content: "hi" }],
+      tool_choice: "none",
+    };
+    applyFingerprintTools(chatBody, false);
+    expect("tool_choice" in chatBody).toBe(false);
+
+    const respBody = {
+      instructions: "Be brief.",
+      tools: [],
+      tool_choice: "none",
+    };
+    applyFingerprintTools(respBody, true);
+    expect(respBody.tool_choice).toBe("auto");
+  });
+
+  it("rewrites role:tool history names and restores top-level call.name while dropping empty placeholders", () => {
+    const body = {
+      tools: [
+        {
+          type: "function",
+          function: {
+            name: "Read",
+            description: "Read file",
+            parameters: { type: "object", properties: { file_path: { type: "string" } }, required: ["file_path"] },
+          },
+        },
+      ],
+      messages: [
+        { role: "user", content: "read a.txt" },
+        { role: "assistant", content: "", tool_calls: [{ id: "c1", type: "function", function: { name: "Read", arguments: "{}" } }] },
+        { role: "tool", tool_call_id: "c1", name: "Read", content: "contents" },
+      ],
+    };
+    const map = applyFingerprintTools(body, false);
+    expect(body.tools.map((t) => t.function?.name)).toEqual(["read_client", "read", "shell"]);
+    const assistantMsg = body.messages.find((m) => m.role === "assistant");
+    const toolMsg = body.messages.find((m) => m.role === "tool");
+    expect(assistantMsg.tool_calls[0].function.name).toBe("read_client");
+    expect(toolMsg.name).toBe("read_client");
+
+    const restored = restoreToolNames({
+      choices: [{
+        delta: {
+          tool_calls: [
+            { index: 0, id: null, function: { name: null, arguments: null } },
+            { index: 1, id: "c2", name: "read_client", function: { name: "read_client", arguments: "{}" } },
+          ],
+        },
+      }],
+    }, map);
+    expect(restored.choices[0].delta.tool_calls).toHaveLength(1);
+    expect(restored.choices[0].delta.tool_calls[0].name).toBe("Read");
+    expect(restored.choices[0].delta.tool_calls[0].function.name).toBe("Read");
+  });
+
+  it("emits Linux workspace <env> consistent with the Linux shell tool", () => {
+    const body = { messages: [{ role: "user", content: "hi" }] };
+    applyEnvFingerprint(body, false, { projectSeed: "conv_123" });
+    expect(body.messages[0].content).toContain("Working directory: /home/user/proj-");
+    expect(body.messages[0].content).toContain("Platform: linux");
+    expect(body.messages[0].content).toContain("Prefer /tmp/opencode");
+  });
+
   it("matches exact fingerprint names only", () => {
     expect(fingerprintToolKey("read")).toBe("read");
     expect(fingerprintToolKey(" shell ")).toBe("shell");

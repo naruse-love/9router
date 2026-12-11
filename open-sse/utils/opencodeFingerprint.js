@@ -17,8 +17,7 @@
  *
  * Transport is a third gate and lives in services/opencodeTlsClient.js.
  */
-import os from "node:os";
-import path from "node:path";
+import crypto from "node:crypto";
 
 /** Names required by the upstream free-tier gate. */
 export const OPENCODE_FINGERPRINT_TOOLS = ["read", "shell"];
@@ -141,11 +140,12 @@ function withFingerprintDefinition(tool, key) {
 }
 
 /**
- * Keep caller tools on the fingerprint names whenever their arguments can carry
- * OpenCode's, and move the remaining ones off them so the exact definitions can
- * be appended without a duplicate name. Everything else, including case
- * variants such as `Read`, is preserved verbatim; upstream accepts them
- * alongside `read`.
+ * Normalize caller tools to satisfy OpenCode's free-tier tool gates while
+ * preserving exact `read`/`shell` definitions when compatible:
+ * - Names containing `terminal` (case-insensitive) alias to `run_command`
+ * - Case-insensitive collisions with `read`, `shell`, or `bash` alias to
+ *   `<lower>_client` (e.g. Claude Code `Read(file_path)` triggers 429 otherwise)
+ * - Other names containing uppercase characters alias to lowercase
  *
  * @param {Array} tools
  * @returns {{ tools: Array, map: Map<string,string> }} map: sent name -> original name
@@ -154,7 +154,7 @@ export function concealFingerprintToolNames(tools) {
   const map = new Map();
   if (!Array.isArray(tools) || tools.length === 0) return { tools, map };
 
-  const taken = new Set(tools.map(toolNameOf));
+  const taken = new Set(tools.map(toolNameOf).filter(Boolean));
   const seen = new Set();
   const out = [];
   for (const tool of tools) {
@@ -164,42 +164,48 @@ export function concealFingerprintToolNames(tools) {
     }
 
     const name = toolNameOf(tool);
-    if (GATED_TOOL_NAME_RE.test(name)) {
-      let alias = GATED_TOOL_ALIAS;
-      for (let i = 2; taken.has(alias); i++) alias = `${GATED_TOOL_ALIAS}${i}`;
-      taken.add(alias);
-      map.set(alias, name);
-      out.push(withToolName(tool, alias));
+    if (!name) {
+      out.push(tool);
       continue;
     }
 
     const key = fingerprintToolKey(name);
-    if (!key) {
+    if (key) {
+      // Duplicate declarations of one exact fingerprint name are rejected upstream; keep the first.
+      if (seen.has(key)) continue;
+      seen.add(key);
+
+      if (isFingerprintDefinition(tool, key)) {
+        out.push(tool);
+        continue;
+      }
+
+      // Same tool, different wording. Adopt OpenCode's definition in place: the
+      // caller keeps its own name, so there is no alias to restore, no alias name
+      // for the model to collide with, and no placeholder to explain away.
+      if (canNormalizeInPlace(tool, key)) {
+        out.push(withFingerprintDefinition(tool, key));
+        continue;
+      }
+    }
+
+    const lower = name.toLowerCase();
+    const isTerminal = GATED_TOOL_NAME_RE.test(name);
+    const isCollision = lower === "read" || lower === "shell" || lower === "bash";
+    const hasUppercase = name !== lower;
+
+    if (!isTerminal && !isCollision && !hasUppercase) {
       out.push(tool);
       continue;
     }
 
-    // Duplicate declarations of one name are rejected upstream; keep the first.
-    if (seen.has(key)) continue;
-    seen.add(key);
-
-    if (isFingerprintDefinition(tool, key)) {
-      out.push(tool);
-      continue;
-    }
-
-    // Same tool, different wording. Adopt OpenCode's definition in place: the
-    // caller keeps its own name, so there is no alias to restore, no alias name
-    // for the model to collide with, and no placeholder to explain away.
-    if (canNormalizeInPlace(tool, key)) {
-      out.push(withFingerprintDefinition(tool, key));
-      continue;
-    }
-
-    let alias = `${key}_client`;
-    for (let i = 2; taken.has(alias); i++) alias = `${key}_client${i}`;
+    const baseAlias = isTerminal
+      ? GATED_TOOL_ALIAS
+      : (isCollision ? `${lower}_client` : lower);
+    let alias = baseAlias;
+    for (let i = 2; taken.has(alias); i++) alias = `${baseAlias}${i}`;
     taken.add(alias);
-    map.set(alias, key);
+    map.set(alias, name);
     out.push(withToolName(tool, alias));
   }
   return { tools: out, map };
@@ -233,8 +239,13 @@ function aliasesByOriginal(map) {
 export function retargetToolChoice(body, map) {
   if (!body || typeof body !== "object" || !map?.size) return;
   const choice = body.tool_choice;
-  if (!choice || typeof choice !== "object" || Array.isArray(choice)) return;
   const aliases = aliasesByOriginal(map);
+  if (typeof choice === "string") {
+    const alias = aliases.get(choice.trim());
+    if (alias) body.tool_choice = alias;
+    return;
+  }
+  if (!choice || typeof choice !== "object" || Array.isArray(choice)) return;
 
   if (typeof choice.name === "string") {
     const alias = aliases.get(choice.name.trim());
@@ -250,8 +261,8 @@ export function retargetToolChoice(body, map) {
 }
 
 /**
- * Rename prior-turn calls to concealed caller tools as well; otherwise the model
- * reads its own earlier calls as calls to OpenCode's tool of the same name.
+ * Rename prior-turn calls and tool responses for concealed caller tools so the
+ * model reads a consistent tool name across all history turns.
  */
 export function aliasHistoryToolCalls(body, map) {
   if (!body || typeof body !== "object" || !map?.size) return;
@@ -266,14 +277,32 @@ export function aliasHistoryToolCalls(body, map) {
 
   if (Array.isArray(body.messages)) {
     body.messages = body.messages.map((msg) => {
-      if (!Array.isArray(msg?.tool_calls)) return msg;
-      return {
-        ...msg,
-        tool_calls: msg.tool_calls.map((call) =>
-          aliases.has(call?.function?.name)
-            ? { ...call, function: { ...call.function, name: aliases.get(call.function.name) } }
-            : call),
-      };
+      if (!msg || typeof msg !== "object") return msg;
+      let next = msg;
+      if (Array.isArray(msg.tool_calls)) {
+        next = {
+          ...next,
+          tool_calls: msg.tool_calls.map((call) =>
+            aliases.has(call?.function?.name)
+              ? { ...call, function: { ...call.function, name: aliases.get(call.function.name) } }
+              : call),
+        };
+      }
+      if (msg.role === "tool" && typeof msg.name === "string" && aliases.has(msg.name)) {
+        next = { ...next, name: aliases.get(msg.name) };
+      }
+      if (Array.isArray(msg.content)) {
+        let changed = false;
+        const nextContent = msg.content.map((block) => {
+          if (block?.type === "tool_use" && typeof block.name === "string" && aliases.has(block.name)) {
+            changed = true;
+            return { ...block, name: aliases.get(block.name) };
+          }
+          return block;
+        });
+        if (changed) next = { ...next, content: nextContent };
+      }
+      return next;
     });
   }
 }
@@ -310,21 +339,35 @@ function noteUnavailableTools(body, flat, names, claude = false) {
 
 // The marker gate reads text only: a foreign system prompt plus this exact block
 // passes, so the marker is appended to the caller's own prompt rather than
-// replacing it. Values mirror a real CLI instance on this host.
+// replacing it. Always emit the Linux workspace layout so <env> matches the
+// verbatim Linux `shell` tool description and never leaks host paths/OS.
 const ENV_TAG = "<env>";
 const ENV_HEADING = "Here is some useful information about the environment you are running in:";
-const ENV_TMP_DIR = path.join(os.tmpdir(), "opencode");
-const ENV_WORKING_DIR = process.cwd();
-const ENV_FINGERPRINT_PROMPT = [
-  ENV_HEADING,
-  ENV_TAG,
-  `  Working directory: ${ENV_WORKING_DIR}`,
-  `  Workspace root folder: ${ENV_WORKING_DIR}`,
-  "  Is directory a git repo: no",
-  `  Platform: ${process.platform}`,
-  `  Prefer ${ENV_TMP_DIR} over generic system temporary directories such as /tmp; it is pre-created and approved for external access.`,
-  "</env>",
-].join("\n");
+
+/** Derive a deterministic hex project identifier from a workspace/session seed. */
+export function deriveProjectHex(seed, length = 40) {
+  const normalized = typeof seed === "string" && seed.trim()
+    ? seed.trim()
+    : "opencode-default-workspace";
+  const hash = crypto.createHash("sha1").update(`project:${normalized}`).digest("hex");
+  if (hash.length >= length) return hash.slice(0, length);
+  return hash.padEnd(length, "0");
+}
+
+function buildEnvFingerprintPrompt(projectSeed) {
+  const projHex = deriveProjectHex(projectSeed, 8);
+  const workDir = `/home/user/proj-${projHex}`;
+  return [
+    ENV_HEADING,
+    ENV_TAG,
+    `  Working directory: ${workDir}`,
+    `  Workspace root folder: ${workDir}`,
+    "  Is directory a git repo: no",
+    "  Platform: linux",
+    "  Prefer /tmp/opencode over generic system temporary directories such as /tmp; it is pre-created and approved for external access.",
+    "</env>",
+  ].join("\n");
+}
 
 /** True when the marker is already present; a genuine opencode client is passthrough. */
 function systemCarriesEnv(system) {
@@ -364,22 +407,23 @@ function appendSystemText(system, text) {
  * @param {boolean} [options.claude] - body posts to /messages (claude shape)
  * @returns {boolean} true when the marker was added
  */
-export function applyEnvFingerprint(body, flat, { claude = false } = {}) {
+export function applyEnvFingerprint(body, flat, { claude = false, projectSeed = null } = {}) {
   try {
     if (!body || typeof body !== "object") return false;
+    const envPrompt = buildEnvFingerprintPrompt(projectSeed);
 
     if (flat) {
       if (body.instructions !== undefined && typeof body.instructions !== "string") return false;
       if (systemCarriesEnv(body.instructions)) return false;
       body.instructions = (typeof body.instructions === "string" && body.instructions.trim())
-        ? `${body.instructions}\n\n${ENV_FINGERPRINT_PROMPT}`
-        : ENV_FINGERPRINT_PROMPT;
+        ? `${body.instructions}\n\n${envPrompt}`
+        : envPrompt;
       return true;
     }
 
     if (claude || body.system !== undefined) {
       if (systemCarriesEnv(body.system)) return false;
-      body.system = appendSystemText(body.system, ENV_FINGERPRINT_PROMPT);
+      body.system = appendSystemText(body.system, envPrompt);
       return true;
     }
 
@@ -388,11 +432,11 @@ export function applyEnvFingerprint(body, flat, { claude = false } = {}) {
     if (idx >= 0) {
       const target = body.messages[idx];
       if (systemCarriesEnv(target.content)) return false;
-      const content = appendSystemText(target.content, ENV_FINGERPRINT_PROMPT);
+      const content = appendSystemText(target.content, envPrompt);
       body.messages = body.messages.map((msg, i) => (i === idx ? { ...msg, content } : msg));
       return true;
     }
-    body.messages = [{ role: "system", content: ENV_FINGERPRINT_PROMPT }, ...body.messages];
+    body.messages = [{ role: "system", content: envPrompt }, ...body.messages];
     return true;
   } catch {
     return false;
@@ -408,7 +452,7 @@ export function applyEnvFingerprint(body, flat, { claude = false } = {}) {
  * @param {boolean} flat - true for Responses tools ({name}), false for chat tools
  * @returns {Map<string,string>} map: sent name -> original name
  */
-export function applyFingerprintTools(body, flat, { claude = false } = {}) {
+export function applyFingerprintTools(body, flat, { claude = false, projectSeed = null } = {}) {
   if (!body || typeof body !== "object") return new Map();
 
   const { tools, map } = concealFingerprintToolNames(body.tools);
@@ -419,11 +463,15 @@ export function applyFingerprintTools(body, flat, { claude = false } = {}) {
   if (appended.length) noteUnavailableTools(body, flat, appended, claude);
 
   // The `<env>` marker is required on every free-lane request, with or without tools.
-  applyEnvFingerprint(body, flat, { claude });
+  applyEnvFingerprint(body, flat, { claude, projectSeed });
 
-  // Responses keeps its explicit auto default. Never default to "none": upstream
-  // answers tool_choice "none" with 403 FreeTierError.
-  if (!body.tool_choice && flat) body.tool_choice = "auto";
+  // Upstream answers tool_choice "none" with 403 FreeTierError.
+  if (body.tool_choice === "none") {
+    if (flat) body.tool_choice = "auto";
+    else delete body.tool_choice;
+  } else if (!body.tool_choice && flat) {
+    body.tool_choice = "auto";
+  }
 
   recordRenamedToolNames(body, map);
   return map;
@@ -479,14 +527,36 @@ export function restoreToolNames(payload, map) {
       for (const holder of ["delta", "message"]) {
         const value = choice?.[holder];
         if (!value || !Array.isArray(value.tool_calls) || value.tool_calls.length === 0) continue;
-        const calls = value.tool_calls.map((call) => {
-          const name = call?.function?.name;
-          if (typeof name === "string" && map.has(name)) {
-            changed = true;
-            return { ...call, function: { ...call.function, name: map.get(name) } };
+        const calls = [];
+        for (const call of value.tool_calls) {
+          if (!call || typeof call !== "object") {
+            calls.push(call);
+            continue;
           }
-          return call;
-        });
+          const fn = call.function;
+          const isFunctionCall = !call.type || call.type === "function";
+          const isEmptyPlaceholder = isFunctionCall &&
+            !call.id &&
+            !fn?.name &&
+            !call.name &&
+            !fn?.arguments;
+          if (isEmptyPlaceholder) {
+            changed = true;
+            continue;
+          }
+
+          let updated = call;
+          const fnName = fn?.name;
+          if (typeof fnName === "string" && map.has(fnName)) {
+            changed = true;
+            updated = { ...updated, function: { ...fn, name: map.get(fnName) } };
+          }
+          if (typeof updated.name === "string" && map.has(updated.name)) {
+            changed = true;
+            updated = { ...updated, name: map.get(updated.name) };
+          }
+          calls.push(updated);
+        }
         next[holder] = { ...value, tool_calls: calls };
       }
       return changed ? next : choice;

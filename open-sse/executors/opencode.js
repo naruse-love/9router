@@ -6,7 +6,7 @@ import { getThinkingLevels } from "../providers/thinkingLevels.js";
 import { injectReasoningContent } from "../utils/reasoningContentInjector.js";
 import { resolveSessionId } from "../utils/sessionManager.js";
 import { isMuseSparkModel } from "../providers/models/helpers.js";
-import { applyFingerprintTools } from "../utils/opencodeFingerprint.js";
+import { applyFingerprintTools, deriveProjectHex } from "../utils/opencodeFingerprint.js";
 import { opencodeTlsFetch } from "../services/opencodeTlsClient.js";
 import { ANTHROPIC_API_VERSION } from "../providers/shared.js";
 import {
@@ -16,14 +16,16 @@ import {
   coerceResponsesOutput,
 } from "../translator/formats/responsesApi.js";
 
-// OpenCode v2 UA shape: opencode/<channel>/<version>/<client>. Upstream rejects
+// OpenCode v2 UA shape aligned with chat_service.dart; upstream rejects
 // the v1 "opencode/1.18.x" form with 403 FreeTierError since 2026-10-14.
-const OPENCODE_UA = "opencode/latest/2.0.26/cli";
-const OPENCODE_CLIENT = "cli";
+const OPENCODE_UA = "opencode/dev/0.0.0-dev-202610272228/opencode";
+const OPENCODE_CLIENT = "opencode";
 const MAX_SESSION_LENGTH = 256;
 const MAX_TOOL_NAME_LEN = 128;
 const SESSION_HEADER = "x-opencode-session";
 const SESSION_FIELD = "_opencodeSession";
+const PROJECT_FIELD = "_opencodeProject";
+const PROJECT_SEED_FIELD = "_opencodeProjectSeed";
 export const OPENCODE_SESSION_RE = /^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$/;
 const BASE62_CHARS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 
@@ -64,9 +66,53 @@ function sleep(ms, signal) {
   });
 }
 
+export function generateRequestId() {
+  return `req_${crypto.randomBytes(12).toString("hex")}`;
+}
+
+export function createOpencodeDirectFetch() {
+  const directFetch = (url, options, proxyUrl) => opencodeTlsFetch(url, {
+    method: options.method,
+    headers: options.headers,
+    body: options.body,
+  }, { signal: options.signal, proxyUrl });
+  // wreq-js tunnels the proxy itself; adapters that cannot must stay on undici.
+  directFetch.proxyCapable = true;
+  return directFetch;
+}
+
+export async function executeWithOpencodeRetry(run, sessionId, args = {}) {
+  for (let attempt = 1; ; attempt++) {
+    const result = await run();
+    const rejection = await classifyRejection(result?.response);
+    if (rejection === "session") {
+      // A client-supplied native session is not ours to replace; this only
+      // drops ids we minted, so the next request starts on a fresh one.
+      if (forgetOpencodeSession(sessionId)) {
+        args.log?.debug?.("SESSION", `OpenCode ${result.response.status}: dropped cached session, next request re-mints`);
+      }
+      return result;
+    }
+    // A disconnected client should not keep the retry loop (and the free lane)
+    // busy for another ~20 s.
+    if (rejection !== "overload" || attempt >= OPENCODE_OVERLOAD_ATTEMPTS || args.signal?.aborted) {
+      return result;
+    }
+    // Release the discarded 429 instead of leaving its stream half-read.
+    result.response.body?.cancel?.().catch?.(() => {});
+    args.log?.debug?.("RETRY", `OpenCode free lane overloaded, retry ${attempt}/${OPENCODE_OVERLOAD_ATTEMPTS - 1}`);
+    const backoff = Math.min(OPENCODE_OVERLOAD_BASE_MS * attempt, OPENCODE_OVERLOAD_MAX_MS);
+    await sleep(backoff + Math.random() * 250, args.signal);
+    // Aborted mid-backoff: surface it the way a disconnect during the fetch does.
+    if (args.signal?.aborted) throw new DOMException("The operation was aborted.", "AbortError");
+  }
+}
+
 function hasValidOpencodeVersion(ua) {
-  const m = String(ua || "").match(/^opencode\/[a-z0-9-]+\/(\d+)\.\d+\.\d+\/[a-z0-9-]+$/i);
-  return !!m && parseInt(m[1], 10) >= 2;
+  const value = String(ua || "");
+  const m = value.match(/^opencode\/[a-z0-9-]+\/(\d+)\.\d+\.\d+\/[a-z0-9-]+$/i);
+  if (m) return parseInt(m[1], 10) >= 2;
+  return /^opencode\/dev\/0\.0\.0-dev-\d+\/[a-z0-9-]+$/i.test(value);
 }
 // Models served by /inference/v1/responses; every other model stays on /chat/completions.
 const RESPONSES_MODELS = new Set([
@@ -403,59 +449,122 @@ function dropAdaptiveReasoningEffort(body) {
   if (body?.reasoning_effort === "auto") delete body.reasoning_effort;
 }
 
+export function buildOpencodeUrl(base, model) {
+  if (isResponsesModel(model)) return `${base}/inference/v1/responses`;
+  if (isMessagesModel(model)) return `${base}/inference/v1/messages`;
+  return `${base}/inference/v1/chat/completions`;
+}
+
+export function buildOpencodeHeaders(credentials, stream = true, url = "", { prepareFallback = null } = {}) {
+  const raw = credentials?.rawHeaders || {};
+  const lower = {};
+  for (const [k, v] of Object.entries(raw)) lower[k.toLowerCase()] = v;
+
+  const downstreamUa = lower["user-agent"] || "";
+  const isOpencodeDownstream = hasValidOpencodeVersion(downstreamUa);
+
+  const prepared = credentials?.[SESSION_FIELD]
+    ? credentials
+    : (prepareFallback ? prepareFallback() : { [SESSION_FIELD]: stableSessionId(credentials) });
+  const session = prepared[SESSION_FIELD];
+  const downstreamProject = normalizeSession(lower["x-opencode-project"]);
+  const project = (downstreamProject && downstreamProject !== "global")
+    ? downstreamProject
+    : (prepared[PROJECT_FIELD] || deriveProjectHex(prepared[PROJECT_SEED_FIELD] || session, 40));
+
+  // Align headers with chat_service.dart v2 OpenCode client fingerprint.
+  const headers = {
+    "Content-Type": "application/json",
+    "Authorization": "Bearer public",
+    "User-Agent": isOpencodeDownstream ? downstreamUa : OPENCODE_UA,
+    "x-opencode-client": lower["x-opencode-client"] || OPENCODE_CLIENT,
+    "x-opencode-project": project,
+    "x-opencode-request": generateRequestId(),
+    "x-opencode-session": session,
+    "x-opencode-session-id": session,
+    "x-session-affinity": session,
+    "x-session-id": session,
+    "Accept": stream ? "text/event-stream" : "*/*",
+  };
+  if (url.endsWith("/messages")) headers["anthropic-version"] = ANTHROPIC_API_VERSION;
+  return headers;
+}
+
+export function transformOpencodeRequest({ provider, config, model, body, credentials }) {
+  if (body && typeof body === "object" && model && !body.model) body.model = model;
+  // Zen rejects non-streaming requests on free models with 403 FreeTierError;
+  // always stream upstream and let the handler layer aggregate for non-stream clients.
+  if (body && typeof body === "object") body.stream = true;
+  const projectSeed = credentials?.[PROJECT_SEED_FIELD] || credentials?.[SESSION_FIELD];
+  if (isResponsesModel(model || body?.model) && body && typeof body === "object") {
+    // ponytail: only models confirmed auto-only; widen the allowlist when evidence appears.
+    if ("tool_choice" in body && body.tool_choice !== "auto"
+      && config?.quirks?.forceAutoToolChoiceModels?.includes(baseModelId(model))) {
+      body.tool_choice = "auto";
+    }
+    const normalized = normalizeResponsesInput(body.input);
+    if (normalized) body.input = normalized;
+    if (!Array.isArray(body.input) || body.input.length === 0) {
+      body.input = [{ type: "message", role: "user", content: [{ type: "input_text", text: "..." }] }];
+    }
+    // Responses API names the output cap max_output_tokens and takes thinking
+    // as reasoning:{effort,summary} — normalize the Chat fields at this boundary.
+    if (body.max_output_tokens === undefined) {
+      if (body.max_completion_tokens !== undefined) body.max_output_tokens = body.max_completion_tokens;
+      else if (body.max_tokens !== undefined) body.max_output_tokens = body.max_tokens;
+    }
+    delete body.max_tokens;
+    delete body.max_completion_tokens;
+    normalizeOpencodeReasoning(model, body);
+    body.stream = true;
+    body.store = false;
+    normalizeResponsesTools(body);
+    sanitizeResponsesItems(body);
+    // Free-tier fingerprint tools are required even when an agent client
+    // already supplied tools. ZCode/Claude Code requests normally have
+    // non-empty tool arrays; skipping cloaking here triggers 403 FreeTierError.
+    applyFingerprintTools(body, true, { projectSeed });
+  } else if (body && typeof body === "object") {
+    const isClaudeMessages = isMessagesModel(model || body?.model);
+    dropAdaptiveReasoningEffort(body);
+    applyFingerprintTools(body, false, { claude: isClaudeMessages, projectSeed });
+    if (!isClaudeMessages && credentials?.[SESSION_FIELD] && body.prompt_cache_key === undefined) {
+      body.prompt_cache_key = credentials[SESSION_FIELD];
+    }
+  }
+  return injectReasoningContent({ provider, model, body });
+}
+
+export function prepareOpencodeCredentials({ body, credentials, providerSessionId, clientTool } = {}) {
+  const sourceCredentials = credentials || {};
+  const session = resolveOpencodeSession(body, sourceCredentials, providerSessionId, clientTool);
+  const projectSeed = normalizeSession(providerSessionId) || sourceCredentials?.connectionId || session;
+
+  return {
+    ...sourceCredentials,
+    [SESSION_FIELD]: session,
+    [PROJECT_FIELD]: deriveProjectHex(projectSeed, 40),
+    [PROJECT_SEED_FIELD]: projectSeed,
+  };
+}
+
 export class OpenCodeExecutor extends BaseExecutor {
   constructor() {
     super("opencode", PROVIDERS.opencode);
   }
 
   prepareRequestCredentials({ body, credentials, providerSessionId, clientTool } = {}) {
-    const sourceCredentials = credentials || {};
-    const session = resolveOpencodeSession(body, sourceCredentials, providerSessionId, clientTool);
-
-    return {
-      ...sourceCredentials,
-      [SESSION_FIELD]: session,
-    };
+    return prepareOpencodeCredentials({ body, credentials, providerSessionId, clientTool });
   }
 
   transformRequest(model, body, stream, credentials) {
-    if (body && typeof body === "object" && model && !body.model) body.model = model;
-    // Zen rejects non-streaming requests on free models with 403 FreeTierError;
-    // always stream upstream and let the handler layer aggregate for non-stream clients.
-    if (body && typeof body === "object") body.stream = true;
-    if (isResponsesModel(model || body?.model) && body && typeof body === "object") {
-      // ponytail: only models confirmed auto-only; widen the allowlist when evidence appears.
-      if ("tool_choice" in body && body.tool_choice !== "auto"
-        && this.config.quirks?.forceAutoToolChoiceModels?.includes(baseModelId(model))) {
-        body.tool_choice = "auto";
-      }
-      const normalized = normalizeResponsesInput(body.input);
-      if (normalized) body.input = normalized;
-      if (!Array.isArray(body.input) || body.input.length === 0) {
-        body.input = [{ type: "message", role: "user", content: [{ type: "input_text", text: "..." }] }];
-      }
-      // Responses API names the output cap max_output_tokens and takes thinking
-      // as reasoning:{effort,summary} — normalize the Chat fields at this boundary.
-      if (body.max_output_tokens === undefined) {
-        if (body.max_completion_tokens !== undefined) body.max_output_tokens = body.max_completion_tokens;
-        else if (body.max_tokens !== undefined) body.max_output_tokens = body.max_tokens;
-      }
-      delete body.max_tokens;
-      delete body.max_completion_tokens;
-      normalizeOpencodeReasoning(model, body);
-      body.stream = true;
-      body.store = false;
-      normalizeResponsesTools(body);
-      sanitizeResponsesItems(body);
-      // Free-tier fingerprint tools are required even when an agent client
-      // already supplied tools. ZCode/Claude Code requests normally have
-      // non-empty tool arrays; skipping cloaking here triggers 403 FreeTierError.
-      applyFingerprintTools(body, true);
-    } else if (body && typeof body === "object") {
-      dropAdaptiveReasoningEffort(body);
-      applyFingerprintTools(body, false, { claude: isMessagesModel(model || body?.model) });
-    }
-    return injectReasoningContent({ provider: this.provider, model, body });
+    return transformOpencodeRequest({
+      provider: this.provider,
+      config: this.config,
+      model,
+      body,
+      credentials,
+    });
   }
 
   // The free gate keys on the TLS ClientHello, so a native Node fetch is refused
@@ -466,13 +575,7 @@ export class OpenCodeExecutor extends BaseExecutor {
   // out on native fetch instead of erroring here.
   async execute(args) {
     const credentials = this.prepareRequestCredentials(args);
-    const directFetch = (url, options, proxyUrl) => opencodeTlsFetch(url, {
-      method: options.method,
-      headers: options.headers,
-      body: options.body,
-    }, { signal: options.signal, proxyUrl });
-    // wreq-js tunnels the proxy itself; adapters that cannot must stay on undici.
-    directFetch.proxyCapable = true;
+    const directFetch = createOpencodeDirectFetch();
     const run = () => super.execute({ ...args, credentials, directFetch });
 
     // The free lane sheds load with 429 "The inference service is overloaded.
@@ -480,66 +583,18 @@ export class OpenCodeExecutor extends BaseExecutor {
     // the OpenCode CLI retries it. Match that behaviour here: inspect a clone of
     // the body (a stream, so never read the original), retry transient overloads
     // with backoff, and hand back every other response untouched.
-    for (let attempt = 1; ; attempt++) {
-      const result = await run();
-      const rejection = await classifyRejection(result?.response);
-      if (rejection === "session") {
-        // A client-supplied native session is not ours to replace; this only
-        // drops ids we minted, so the next request starts on a fresh one.
-        if (forgetOpencodeSession(credentials[SESSION_FIELD])) {
-          args.log?.debug?.("SESSION", `OpenCode ${result.response.status}: dropped cached session, next request re-mints`);
-        }
-        return result;
-      }
-      // A disconnected client should not keep the retry loop (and the free lane)
-      // busy for another ~20 s.
-      if (rejection !== "overload" || attempt >= OPENCODE_OVERLOAD_ATTEMPTS || args.signal?.aborted) {
-        return result;
-      }
-      // Release the discarded 429 instead of leaving its stream half-read.
-      result.response.body?.cancel?.().catch?.(() => {});
-      args.log?.debug?.("RETRY", `OpenCode free lane overloaded, retry ${attempt}/${OPENCODE_OVERLOAD_ATTEMPTS - 1}`);
-      const backoff = Math.min(OPENCODE_OVERLOAD_BASE_MS * attempt, OPENCODE_OVERLOAD_MAX_MS);
-      await sleep(backoff + Math.random() * 250, args.signal);
-      // Aborted mid-backoff: surface it the way a disconnect during the fetch does.
-      if (args.signal?.aborted) throw new DOMException("The operation was aborted.", "AbortError");
-    }
+    return executeWithOpencodeRetry(run, credentials[SESSION_FIELD], args);
   }
 
   // Free tier moved from /zen/v1 to /inference/v1 (OpenCode v2); /zen/v1 now
   // answers every free request with 403 FreeTierError.
   buildUrl(model) {
-    const base = this.config.baseUrl;
-    if (isResponsesModel(model)) return `${base}/inference/v1/responses`;
-    if (isMessagesModel(model)) return `${base}/inference/v1/messages`;
-    return `${base}/inference/v1/chat/completions`;
+    return buildOpencodeUrl(this.config.baseUrl, model);
   }
 
   buildHeaders(credentials, stream = true, url = "") {
-    const raw = credentials?.rawHeaders || {};
-    const lower = {};
-    for (const [k, v] of Object.entries(raw)) lower[k.toLowerCase()] = v;
-
-    const downstreamUa = lower["user-agent"] || "";
-    const isOpencodeDownstream = hasValidOpencodeVersion(downstreamUa);
-
-    const session = credentials?.[SESSION_FIELD] || this.prepareRequestCredentials({ credentials })[SESSION_FIELD];
-
-    // Mirrors the v2 CLI. Upstream needs x-opencode-session-id next to
-    // x-opencode-session, and rejects any x-opencode-request (v1 only) with 403.
-    const headers = {
-      "Content-Type": "application/json",
-      "Authorization": "Bearer public",
-      "User-Agent": isOpencodeDownstream ? downstreamUa : OPENCODE_UA,
-      "x-opencode-client": lower["x-opencode-client"] || OPENCODE_CLIENT,
-      "x-opencode-session": session,
-      "x-opencode-session-id": session,
-      "x-session-affinity": session,
-      "x-session-id": session,
-      "x-opencode-project": lower["x-opencode-project"] || "global",
-      "Accept": stream ? "text/event-stream" : "*/*",
-    };
-    if (url.endsWith("/messages")) headers["anthropic-version"] = ANTHROPIC_API_VERSION;
-    return headers;
+    return buildOpencodeHeaders(credentials, stream, url, {
+      prepareFallback: () => this.prepareRequestCredentials({ credentials }),
+    });
   }
 }
