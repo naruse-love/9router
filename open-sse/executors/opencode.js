@@ -6,7 +6,12 @@ import { getThinkingLevels } from "../providers/thinkingLevels.js";
 import { injectReasoningContent } from "../utils/reasoningContentInjector.js";
 import { resolveSessionId } from "../utils/sessionManager.js";
 import { isMuseSparkModel } from "../providers/models/helpers.js";
-import { applyFingerprintTools, deriveProjectHex } from "../utils/opencodeFingerprint.js";
+import {
+  applyFingerprintTools,
+  deriveProjectHex,
+  recordRenamedToolNames,
+  takeRenamedToolNames,
+} from "../utils/opencodeFingerprint.js";
 import { opencodeTlsFetch } from "../services/opencodeTlsClient.js";
 import { ANTHROPIC_API_VERSION } from "../providers/shared.js";
 import {
@@ -532,7 +537,12 @@ export function transformOpencodeRequest({ provider, config, model, body, creden
       body.prompt_cache_key = credentials[SESSION_FIELD];
     }
   }
-  return injectReasoningContent({ provider, model, body });
+  const result = injectReasoningContent({ provider, model, body });
+  if (result && result !== body) {
+    const renameMap = takeRenamedToolNames(body);
+    if (renameMap?.size) recordRenamedToolNames(result, renameMap);
+  }
+  return result;
 }
 
 export function prepareOpencodeCredentials({ body, credentials, providerSessionId, clientTool } = {}) {

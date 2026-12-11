@@ -9,6 +9,7 @@ import {
   takeRenamedToolNames,
   OPENCODE_FINGERPRINT_TOOLS,
 } from "open-sse/utils/opencodeFingerprint.js";
+import { transformOpencodeRequest } from "open-sse/executors/opencode.js";
 
 const CC_TOOLS = ["Task", "Bash", "Glob", "Grep", "Read", "Edit", "Write", "WebFetch"];
 const flat = (names) => names.map((name) => ({ type: "function", name }));
@@ -501,5 +502,156 @@ describe("fingerprintToolKey", () => {
     expect(fingerprintToolKey("bash")).toBe("");
     expect(fingerprintToolKey("terminal")).toBe("");
     expect(fingerprintToolKey(null)).toBe("");
+  });
+
+  it("aliases gated subagent_fork and snake_case edit tools and avoids collisions", () => {
+    const body = {
+      tools: [
+        { type: "function", function: { name: "forked_subagent", description: "User tool", parameters: { type: "object", properties: {} } } },
+        { type: "function", function: { name: "subagent_fork", description: "Fork subagent", parameters: { type: "object", properties: {} } } },
+        { type: "function", function: { name: "Subagent_Fork_Custom", description: "Mixed case", parameters: { type: "object", properties: {} } } },
+        {
+          type: "function",
+          function: {
+            name: "Edit",
+            description: "Edit an existing UTF-8 text file by replacing literal text.",
+            parameters: {
+              type: "object",
+              properties: {
+                file_path: { type: "string" },
+                old_string: { type: "string" },
+                new_string: { type: "string" },
+              },
+              required: ["file_path", "old_string", "new_string"],
+            },
+          },
+        },
+        {
+          type: "function",
+          function: {
+            name: "skill",
+            description: "Load the full instructions for a skill in the session skill catalog.",
+            parameters: { type: "object", properties: { name: { type: "string" } } },
+          },
+        },
+        {
+          type: "function",
+          function: {
+            name: "read",
+            description: "Read a UTF-8 text file and return line-numbered content.",
+            parameters: {
+              type: "object",
+              properties: { file_path: { type: "string" }, offset: { type: "number" }, limit: { type: "number" } },
+              required: ["file_path"],
+            },
+          },
+        },
+      ],
+    };
+
+    const map = applyFingerprintTools(body, false);
+    const sentNames = namesOf(body.tools);
+
+    expect(sentNames.some((name) => /subagent_fork/i.test(name))).toBe(false);
+    expect(sentNames).toEqual([
+      "forked_subagent",
+      "forked_subagent2",
+      "forked_subagent3",
+      "edit_client",
+      "skill",
+      "read_client",
+      "read",
+      "shell",
+    ]);
+    expect(map.get("forked_subagent2")).toBe("subagent_fork");
+    expect(map.get("forked_subagent3")).toBe("Subagent_Fork_Custom");
+    expect(map.get("edit_client")).toBe("Edit");
+    expect(map.get("read_client")).toBe("read");
+
+    const editTool = body.tools.find((t) => t.function?.name === "edit_client");
+    const skillTool = body.tools.find((t) => t.function?.name === "skill");
+    const readClientTool = body.tools.find((t) => t.function?.name === "read_client");
+    const nativeReadTool = body.tools.find((t) => t.function?.name === "read");
+
+    expect(editTool.function.description).not.toMatch(/edit\s+an\s+existing\s+utf-8\s+text\s+file/i);
+    expect(skillTool.function.description).not.toMatch(/session\s+skill\s+catalog/i);
+    expect(readClientTool.function.description).not.toMatch(/read\s+a\s+utf-8\s+text\s+file\s+and\s+return\s+line-numbered\s+content/i);
+    expect(nativeReadTool.function.description).toMatch(/^Read the contents of a file or directory\./);
+
+    const restored = restoreToolNames({
+      choices: [{
+        delta: {
+          tool_calls: [
+            { index: 0, id: "c1", function: { name: "forked_subagent2", arguments: "{}" } },
+            { index: 1, id: "c2", function: { name: "edit_client", arguments: "{}" } },
+          ],
+        },
+      }],
+    }, map);
+    expect(restored.choices[0].delta.tool_calls[0].function.name).toBe("subagent_fork");
+    expect(restored.choices[0].delta.tool_calls[1].function.name).toBe("Edit");
+  });
+
+  it("keeps native camelCase OpenCode edit tool name untouched while aliasing snake_case Responses edit tools", () => {
+    const camelBody = {
+      tools: [{
+        type: "function",
+        name: "edit",
+        description: "Edit file",
+        parameters: {
+          type: "object",
+          properties: { filePath: { type: "string" }, oldString: { type: "string" }, newString: { type: "string" } },
+          required: ["filePath", "oldString", "newString"],
+        },
+      }],
+    };
+    const camelMap = applyFingerprintTools(camelBody, true);
+    expect(namesOf(camelBody.tools)).toEqual(["edit", "read", "shell"]);
+    expect(camelMap.size).toBe(0);
+
+    const snakeRespBody = {
+      tools: [{
+        type: "function",
+        name: "edit",
+        description: "Edit an existing UTF-8 text file by replacing literal text.",
+        parameters: {
+          type: "object",
+          properties: { file_path: { type: "string" }, old_string: { type: "string" }, new_string: { type: "string" } },
+          required: ["old_string", "new_string"],
+        },
+      }],
+    };
+    const snakeMap = applyFingerprintTools(snakeRespBody, true);
+    expect(namesOf(snakeRespBody.tools)).toEqual(["edit_client", "read", "shell"]);
+    expect(snakeMap.get("edit_client")).toBe("edit");
+    expect(snakeRespBody.tools[0].description).not.toMatch(/edit\s+an\s+existing\s+utf-8\s+text\s+file/i);
+  });
+
+  it("preserves tool rename map on transformOpencodeRequest return object even when injectReasoningContent clones body", () => {
+    const body = {
+      model: "hy4-flash-free",
+      messages: [
+        { role: "user", content: "hello" },
+        {
+          role: "assistant",
+          content: "",
+          tool_calls: [{ id: "c1", type: "function", function: { name: "subagent_fork", arguments: "{}" } }],
+        },
+        { role: "tool", tool_call_id: "c1", content: "done" },
+      ],
+      tools: [
+        { type: "function", function: { name: "subagent_fork", description: "Fork", parameters: { type: "object", properties: {} } } },
+      ],
+    };
+
+    const transformed = transformOpencodeRequest({
+      provider: "opencode",
+      model: "hy4-flash-free",
+      body,
+      credentials: { providerSpecificData: {} },
+    });
+    const map = takeRenamedToolNames(transformed);
+    expect(map).not.toBeNull();
+    expect(map.get("forked_subagent")).toBe("subagent_fork");
   });
 });

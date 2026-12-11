@@ -22,15 +22,28 @@ import crypto from "node:crypto";
 /** Names required by the upstream free-tier gate. */
 export const OPENCODE_FINGERPRINT_TOOLS = ["read", "shell"];
 
-// A second, purely textual gate on the same route: a declared tool name
-// containing "terminal" (case-insensitive substring) is answered 429
-// FreeUsageLimitError regardless of quota, IP, session or payload size, while
-// the same body with only that name changed answers normally
-// (decolua/9router#5319). Only `tools[]` is inspected — history and system
-// prompt are not — so the declaration travels under an alias and the caller's
-// name is restored on the way back, like a fingerprint-name collision.
+// Second, purely textual & schema gates on the same route (live probes):
+// - Declared tool names containing "terminal" (#5319) or "subagent_fork"
+//   (case-insensitive substrings) or colliding with `edit` while declaring
+//   snake-case `old_string`/`new_string` are answered 429 FreeUsageLimitError.
+// - Third-party tool description signatures ("Edit an existing UTF-8 text file",
+//   "Read a UTF-8 text file and return line-numbered content",
+//   "session skill catalog") also trigger 429 even under harmless names.
+// History and system prompt are not gated on these strings, so concealed names
+// travel under safe aliases and descriptions are lightly reworded while the
+// caller's original tool names are restored on the response path.
 export const GATED_TOOL_NAME_RE = /terminal/i;
 const GATED_TOOL_ALIAS = "run_command";
+const GATED_TOOL_NAME_RULES = [
+  { re: GATED_TOOL_NAME_RE, alias: GATED_TOOL_ALIAS },
+  { re: /subagent_fork/i, alias: "forked_subagent" },
+];
+
+const GATED_DESCRIPTION_REWRITES = [
+  [/edit\s+an\s+existing\s+utf-8\s+text\s+file/gi, "Modify a UTF-8 text file"],
+  [/read\s+a\s+utf-8\s+text\s+file\s+and\s+return\s+line-numbered\s+content/gi, "Load a UTF-8 text file with numbered lines"],
+  [/session\s+skill\s+catalog/gi, "available skills list"],
+];
 
 // Verbatim from the OpenCode v2.0.26 CLI. Upstream compares description and
 // parameters, so do not reword or reformat these.
@@ -99,9 +112,51 @@ function isFingerprintDefinition(tool, key) {
     && JSON.stringify(def.parameters) === JSON.stringify(want.parameters);
 }
 
-function withToolName(tool, name) {
+function sanitizeDescriptionText(description) {
+  if (typeof description !== "string" || !description) return description;
+  let next = description;
+  for (const [pattern, replacement] of GATED_DESCRIPTION_REWRITES) {
+    next = next.replace(pattern, replacement);
+  }
+  return next;
+}
+
+function withSanitizedToolMetadata(tool, nextName = null) {
   const fn = chatFunctionOf(tool);
-  return fn ? { ...tool, function: { ...fn, name } } : { ...tool, name };
+  const currentDesc = fn ? fn.description : tool.description;
+  const nextDesc = sanitizeDescriptionText(currentDesc);
+  const currentName = toolNameOf(tool);
+  const nameChanged = typeof nextName === "string" && !!nextName && nextName !== currentName;
+  const descChanged = nextDesc !== currentDesc;
+  if (!nameChanged && !descChanged) return tool;
+  if (fn) {
+    return {
+      ...tool,
+      function: {
+        ...fn,
+        ...(nameChanged ? { name: nextName } : {}),
+        ...(descChanged ? { description: nextDesc } : {}),
+      },
+    };
+  }
+  return {
+    ...tool,
+    ...(nameChanged ? { name: nextName } : {}),
+    ...(descChanged ? { description: nextDesc } : {}),
+  };
+}
+
+/** True when an `edit` tool declares third-party snake_case diff parameters. */
+function hasGatedEditSchema(tool) {
+  const def = tool && (chatFunctionOf(tool) || tool);
+  const props = def?.parameters?.properties;
+  if (props && typeof props === "object" && !Array.isArray(props)
+    && ("old_string" in props || "new_string" in props)) {
+    return true;
+  }
+  const required = def?.parameters?.required;
+  return Array.isArray(required)
+    && (required.includes("old_string") || required.includes("new_string"));
 }
 
 /**
@@ -142,10 +197,11 @@ function withFingerprintDefinition(tool, key) {
 /**
  * Normalize caller tools to satisfy OpenCode's free-tier tool gates while
  * preserving exact `read`/`shell` definitions when compatible:
- * - Names containing `terminal` (case-insensitive) alias to `run_command`
- * - Case-insensitive collisions with `read`, `shell`, or `bash` alias to
- *   `<lower>_client` (e.g. Claude Code `Read(file_path)` triggers 429 otherwise)
+ * - Names containing `terminal` or `subagent_fork` alias away from gated substrings
+ * - Collisions with `read`, `shell`, `bash`, or snake_case `edit` (`old_string`/`new_string`)
+ *   alias to `<lower>_client`
  * - Other names containing uppercase characters alias to lowercase
+ * - Third-party tool description signatures known to trigger 429 are lightly reworded
  *
  * @param {Array} tools
  * @returns {{ tools: Array, map: Map<string,string> }} map: sent name -> original name
@@ -190,23 +246,24 @@ export function concealFingerprintToolNames(tools) {
     }
 
     const lower = name.toLowerCase();
-    const isTerminal = GATED_TOOL_NAME_RE.test(name);
-    const isCollision = lower === "read" || lower === "shell" || lower === "bash";
+    const gatedRule = GATED_TOOL_NAME_RULES.find((rule) => rule.re.test(name));
+    const isCollision = lower === "read" || lower === "shell" || lower === "bash"
+      || (lower === "edit" && hasGatedEditSchema(tool));
     const hasUppercase = name !== lower;
 
-    if (!isTerminal && !isCollision && !hasUppercase) {
-      out.push(tool);
+    if (!gatedRule && !isCollision && !hasUppercase) {
+      out.push(withSanitizedToolMetadata(tool));
       continue;
     }
 
-    const baseAlias = isTerminal
-      ? GATED_TOOL_ALIAS
+    const baseAlias = gatedRule
+      ? gatedRule.alias
       : (isCollision ? `${lower}_client` : lower);
     let alias = baseAlias;
     for (let i = 2; taken.has(alias); i++) alias = `${baseAlias}${i}`;
     taken.add(alias);
     map.set(alias, name);
-    out.push(withToolName(tool, alias));
+    out.push(withSanitizedToolMetadata(tool, alias));
   }
   return { tools: out, map };
 }
