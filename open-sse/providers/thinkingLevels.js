@@ -45,6 +45,8 @@ const PATTERN_THINKING = [
   // Gemini 4 Neon & Hydrogen support xhigh in addition to low/medium/high (no minimal/none).
   { pattern: "*gemini-4-neon*", levels: ["low", "medium", "high", "xhigh"] },
   { pattern: "*gemini-4-hydrogen*", levels: ["low", "medium", "high", "xhigh"] },
+  // Gemini Helium adds a "minimal" floor below low (default high, cannot disable).
+  { pattern: "*gemini-helium*", levels: ["minimal", "low", "medium", "high", "xhigh"] },
   // Gemini 4 (Argon, Carbon) rejects "minimal" with 400 — LOW is the floor; cannot disable thinking.
   { pattern: "*gemini-4*", levels: ["low", "medium", "high"] },
   // Antigravity Claude 5.5 supports low, medium, high, max (no xhigh, no none).
