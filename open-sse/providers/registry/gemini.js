@@ -1,4 +1,5 @@
 import { GOOGLE_OAUTH_CLIENT } from "../shared.js";
+import { geminiToolFallback } from "../../config/defaultThinkingSignature.js";
 
 export default {
   id: "gemini",
@@ -6,7 +7,7 @@ export default {
   hasFree: true,
   alias: "gemini",
   display: {
-    name: "Gemini",
+    name: "Gemini (AI Studio)",
     icon: "diamond",
     color: "#4285F4",
     textIcon: "GE",
@@ -28,6 +29,7 @@ export default {
       502: { attempts: 1, delayMs: 1000 },
       503: { attempts: 0 },
     },
+    thinkingReplay: { importedToolFallback: geminiToolFallback },
     clientId: "681255809395-oo8ft2oprdrnp9e3aqf6av3hmdib135j.apps.googleusercontent.com",
     clientSecret: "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",
     auth: {
@@ -42,8 +44,10 @@ export default {
     },
   },
   models: [
-    { id: "gemini-helium", name: "Gemini Helium" },
     { id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen" },
+    { id: "gemini-helium", name: "Gemini Helium" },
+    { id: "gemini-4-carbon", name: "Gemini 4 Carbon" },
+    { id: "gemini-4-neon", name: "Gemini 4 Neon" },
     { id: "gemini-4-argon", name: "Gemini 4 Argon" },
     { id: "gemini-3.8-flash", name: "Gemini 3.8 Flash" },
     { id: "gemini-3.7-flash", name: "Gemini 3.7 Flash" },

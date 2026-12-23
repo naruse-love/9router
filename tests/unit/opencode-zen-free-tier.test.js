@@ -78,7 +78,7 @@ describe("OpenCodeZenExecutor free-tier auth", () => {
     }, false, { _opencodeZenSession: headers["x-opencode-session"] });
     expect(transformed.stream).toBe(true);
     expect(transformed.prompt_cache_key).toBe(headers["x-opencode-session"]);
-    expect(transformed.tools.map((t) => t.function?.name)).toEqual(["read", "shell"]);
+    expect(transformed.tools.map((t) => t.function?.name)).toEqual(["edit", "glob", "grep", "read", "shell"]);
     expect(transformed.messages[0].content).toContain("<env>");
   });
 
