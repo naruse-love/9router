@@ -21,6 +21,7 @@ const PERIOD_MS = { "24h": 86400000, "7d": 604800000, "30d": 2592000000, "60d": 
 
 // In-memory state shared across Next.js modules
 if (!global._pendingRequests) global._pendingRequests = { byModel: {}, byAccount: {} };
+if (!global._pendingReqSeq) global._pendingReqSeq = 0;
 if (!global._lastErrorProvider) global._lastErrorProvider = { provider: "", ts: 0 };
 if (!global._statsEmitter) {
   global._statsEmitter = new EventEmitter();
@@ -210,41 +211,79 @@ export async function getActiveConcurrency(limit = 100) {
 
   for (const group of pendingGroups.values()) {
     if (!group.requests.size) continue;
-    let posting = 0;
-    let streaming = 0;
-    let oldestStartedAt = Infinity;
-
-    for (const entry of group.requests) {
-      const isStreaming = typeof entry === "object" && entry?.phase === "streaming";
-      if (isStreaming) streaming++;
-      else posting++;
-      if (typeof entry === "object" && entry?.startedAt && entry.startedAt < oldestStartedAt) {
-        oldestStartedAt = entry.startedAt;
-      }
-    }
-
     const connectionId = group.connectionId || null;
     const account = connectionId
       ? (connectionMap[connectionId] || `Account ${String(connectionId).slice(0, 8)}...`)
       : null;
 
-    items.push({
-      provider: group.provider || "unknown",
-      model: group.model || "unknown",
-      connectionId,
-      account,
-      total: posting + streaming,
-      posting,
-      streaming,
-      startedAt: Number.isFinite(oldestStartedAt) ? oldestStartedAt : null,
-    });
+    for (const entry of group.requests) {
+      if (typeof entry !== "object" || !entry) continue;
+      const isStreaming = entry.phase === "streaming";
+      items.push({
+        id: entry.id || null,
+        provider: group.provider || "unknown",
+        model: group.model || "unknown",
+        connectionId,
+        account,
+        phase: isStreaming ? "streaming" : "posting",
+        startedAt: entry.startedAt || null,
+        streamingAt: entry.streamingAt || null,
+        interrupting: entry.interrupting === true,
+        interruptible: typeof entry.onInterrupt === "function",
+        ...(entry.meta || {}),
+      });
+    }
   }
 
-  items.sort((a, b) => b.total - a.total || a.provider.localeCompare(b.provider) || a.model.localeCompare(b.model));
+  // Show the longest-running requests first so stuck calls are immediately actionable.
+  items.sort((a, b) => (a.startedAt || Infinity) - (b.startedAt || Infinity) || a.provider.localeCompare(b.provider) || a.model.localeCompare(b.model));
   return { ...snapshot, items: items.slice(0, limit) };
 }
 
-export function trackPendingRequest(model, provider, connectionId, started, error = false) {
+export function interruptPendingRequest(id) {
+  if (!id || typeof id !== "string") return { found: false };
+  for (const group of pendingGroups.values()) {
+    for (const entry of group.requests) {
+      if (typeof entry !== "object" || entry?.id !== id) continue;
+      if (typeof entry.onInterrupt !== "function") {
+        return { found: true, interruptible: false, phase: entry.phase || "posting" };
+      }
+      if (entry.interrupting) {
+        return { found: true, interruptible: true, alreadyInterrupting: true, phase: entry.phase || "posting" };
+      }
+      entry.interrupting = true;
+      scheduleStatsEvent("pending", 50);
+      try {
+        entry.onInterrupt(entry.phase || "posting");
+      } catch (err) {
+        console.error("[Pending] Interrupt callback failed:", err?.message || err);
+        return { found: true, interruptible: true, error: "Interrupt failed", phase: entry.phase || "posting" };
+      }
+      return { found: true, interruptible: true, interrupted: true, phase: entry.phase || "posting" };
+    }
+  }
+  return { found: false };
+}
+
+function sanitizePendingMeta(meta) {
+  if (!meta || typeof meta !== "object") return null;
+  const out = {};
+  if (typeof meta.msgCount === "number" && Number.isFinite(meta.msgCount)) out.msgCount = Math.max(0, Math.floor(meta.msgCount));
+  if (typeof meta.toolCount === "number" && Number.isFinite(meta.toolCount)) out.toolCount = Math.max(0, Math.floor(meta.toolCount));
+  if (typeof meta.inputChars === "number" && Number.isFinite(meta.inputChars)) out.inputChars = Math.max(0, Math.floor(meta.inputChars));
+  if (typeof meta.estTokens === "number" && Number.isFinite(meta.estTokens)) out.estTokens = Math.max(0, Math.floor(meta.estTokens));
+  if (typeof meta.imageCount === "number" && Number.isFinite(meta.imageCount)) out.imageCount = Math.max(0, Math.floor(meta.imageCount));
+  if (typeof meta.stream === "boolean") out.stream = meta.stream;
+  if (typeof meta.attempt === "number" && Number.isFinite(meta.attempt)) out.attempt = Math.max(1, Math.floor(meta.attempt));
+  if (typeof meta.endpoint === "string" && meta.endpoint) out.endpoint = meta.endpoint.slice(0, 80);
+  if (typeof meta.clientModel === "string" && meta.clientModel) out.clientModel = meta.clientModel.slice(0, 120);
+  if (typeof meta.contextPreview === "string" && meta.contextPreview) {
+    out.contextPreview = meta.contextPreview.replace(/[\x00-\x1f\x7f]/g, " ").replace(/\s+/g, " ").trim().slice(0, 100);
+  }
+  return Object.keys(out).length ? out : null;
+}
+
+export function trackPendingRequest(model, provider, connectionId, started, error = false, options = null) {
   const key = JSON.stringify([connectionId, model, provider]);
   let group = pendingGroups.get(key);
   if (!started) {
@@ -287,13 +326,25 @@ export function trackPendingRequest(model, provider, connectionId, started, erro
       statsEmitter.emit("activity");
     }
   };
-  entry = { phase: "posting", startedAt: Date.now(), finish };
+  const seq = ++global._pendingReqSeq;
+  const id = `r-${Date.now().toString(36)}-${seq.toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  entry = {
+    id,
+    phase: "posting",
+    startedAt: Date.now(),
+    streamingAt: null,
+    interrupting: false,
+    onInterrupt: typeof options?.onInterrupt === "function" ? options.onInterrupt : null,
+    meta: sanitizePendingMeta(options?.meta),
+    finish,
+  };
   const timer = setTimeout(finish, PENDING_IDLE_TIMEOUT_MS);
   timer.unref?.();
   group.requests.add(entry);
   updateCounts(1);
   if (group.requests.size === 1) statsEmitter.emit("activity");
   return {
+    id,
     finish,
     touch() {
       if (group.requests.has(entry)) timer.refresh?.();
@@ -303,7 +354,12 @@ export function trackPendingRequest(model, provider, connectionId, started, erro
       timer.refresh?.();
       if (entry.phase === "streaming") return;
       entry.phase = "streaming";
+      entry.streamingAt = Date.now();
       scheduleStatsEvent("pending");
+    },
+    setInterruptHandler(fn) {
+      if (!group.requests.has(entry)) return;
+      entry.onInterrupt = typeof fn === "function" ? fn : null;
     },
   };
 }

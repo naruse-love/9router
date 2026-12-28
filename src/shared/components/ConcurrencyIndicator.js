@@ -11,6 +11,39 @@ function getProviderLabel(providerId) {
   return AI_PROVIDERS[providerId]?.name || providerId || "unknown";
 }
 
+function formatDuration(ms) {
+  if (!Number.isFinite(ms) || ms < 0) return "0s";
+  const totalSec = Math.floor(ms / 1000);
+  if (totalSec < 60) return `${totalSec}s`;
+  if (totalSec < 3600) {
+    const m = Math.floor(totalSec / 60);
+    const s = totalSec % 60;
+    return `${m}m ${String(s).padStart(2, "0")}s`;
+  }
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  return `${h}h ${String(m).padStart(2, "0")}m`;
+}
+
+function formatTtft(ms) {
+  if (!Number.isFinite(ms) || ms < 0) return "";
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  return `${(ms / 1000).toFixed(1)}s`;
+}
+
+function formatTokens(n) {
+  if (!Number.isFinite(n) || n <= 0) return "";
+  if (n < 1000) return String(n);
+  if (n < 10000) return `${(n / 1000).toFixed(1)}k`;
+  return `${Math.round(n / 1000)}k`;
+}
+
+function durationColorClass(ms) {
+  if (ms >= 60000) return "text-red-600 dark:text-red-400";
+  if (ms >= 30000) return "text-amber-600 dark:text-amber-400";
+  return "text-text-muted";
+}
+
 function StatusDot({ total, streaming, connected, size = "sm" }) {
   const dim = size === "xs" ? "h-1.5 w-1.5" : "h-2 w-2";
   if (!connected) {
@@ -36,6 +69,19 @@ StatusDot.propTypes = {
 };
 
 function ConcurrencyPopover({ connected, total, posting, streaming, providers, items, providerFilter = null, onClose }) {
+  const [now, setNow] = useState(() => Date.now());
+  const [pendingIds, setPendingIds] = useState(() => ({}));
+  const [actionError, setActionError] = useState("");
+  const errorTimerRef = useRef(null);
+
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => {
+      clearInterval(timer);
+      if (errorTimerRef.current) clearTimeout(errorTimerRef.current);
+    };
+  }, []);
+
   const filteredProviders = useMemo(() => {
     if (!providerFilter) return providers;
     const key = providerFilter.toLowerCase();
@@ -48,11 +94,43 @@ function ConcurrencyPopover({ connected, total, posting, streaming, providers, i
     return items.filter((item) => (item.provider || "").toLowerCase() === key);
   }, [items, providerFilter]);
 
+  const showError = (msg) => {
+    setActionError(msg);
+    if (errorTimerRef.current) clearTimeout(errorTimerRef.current);
+    errorTimerRef.current = setTimeout(() => setActionError(""), 3000);
+  };
+
+  const handleInterrupt = async (item) => {
+    if (!item?.id || item.interrupting || pendingIds[item.id]) return;
+    setActionError("");
+    setPendingIds((prev) => ({ ...prev, [item.id]: true }));
+    try {
+      const res = await fetch("/api/usage/active/interrupt", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: item.id }),
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        showError(data?.error || `HTTP ${res.status}`);
+      }
+    } catch (err) {
+      showError(err?.message || "Interrupt failed");
+    } finally {
+      setPendingIds((prev) => {
+        if (!prev[item.id]) return prev;
+        const next = { ...prev };
+        delete next[item.id];
+        return next;
+      });
+    }
+  };
+
   return (
     <div
       role="dialog"
       aria-label="Live Concurrency"
-      className="fixed right-3 top-14 z-50 w-80 max-w-[calc(100vw-24px)] rounded-[16px] lg-menu p-3 sm:absolute sm:right-0 sm:top-full sm:mt-2"
+      className="fixed right-3 top-14 z-50 w-[420px] max-w-[calc(100vw-24px)] rounded-[16px] lg-menu p-3 sm:absolute sm:right-0 sm:top-full sm:mt-2"
     >
       <div className="flex items-center justify-between gap-2 pb-2 border-b border-border/60">
         <div className="flex items-center gap-2 min-w-0">
@@ -87,7 +165,7 @@ function ConcurrencyPopover({ connected, total, posting, streaming, providers, i
             <span
               key={p.provider}
               className="inline-flex items-center gap-1 rounded-full bg-black/5 dark:bg-white/10 px-2 py-0.5 text-[10px] font-medium text-text-main tabular-nums"
-              title={`${getProviderLabel(p.provider)}: POST ${p.posting} / Streaming ${p.streaming}`}
+              title={`${getProviderLabel(p.provider)}: POST ${p.posting} / ${translate("Streaming")} ${p.streaming}`}
             >
               <span className="max-w-[110px] truncate">{getProviderLabel(p.provider)}</span>
               <span className="font-semibold">{p.total}</span>
@@ -96,40 +174,154 @@ function ConcurrencyPopover({ connected, total, posting, streaming, providers, i
         </div>
       )}
 
+      {actionError && (
+        <div className="mb-2 rounded-[10px] bg-red-500/10 border border-red-500/25 px-2.5 py-1.5 text-[11px] text-red-600 dark:text-red-400">
+          {actionError}
+        </div>
+      )}
+
       {filteredItems.length === 0 ? (
         <div className="py-4 text-center text-xs text-text-muted">
           {translate("No active sessions")}
         </div>
       ) : (
-        <div className="max-h-56 overflow-y-auto divide-y divide-border/40 pr-0.5 custom-scrollbar">
-          {filteredItems.map((item, idx) => (
-            <div key={`${item.provider}-${item.model}-${item.connectionId || idx}`} className="py-1.5 flex items-center justify-between gap-2 text-xs">
-              <div className="min-w-0 flex-1">
-                <div className="font-mono text-[11px] text-text-main truncate" title={item.model}>
-                  {item.model}
+        <div className="max-h-72 overflow-y-auto divide-y divide-border/40 pr-0.5 custom-scrollbar">
+          {filteredItems.map((item, idx) => {
+            const isStreaming = item.phase === "streaming";
+            const elapsedMs = item.startedAt ? Math.max(0, now - item.startedAt) : 0;
+            const ttftMs = item.startedAt && item.streamingAt ? Math.max(0, item.streamingAt - item.startedAt) : null;
+            const isInterrupting = item.interrupting || Boolean(pendingIds[item.id]);
+            const canInterrupt = Boolean(item.id) && item.interruptible;
+            const tokenLabel = formatTokens(item.estTokens);
+            const titleText = item.clientModel && item.clientModel !== item.model
+              ? `${item.clientModel} → ${item.model}`
+              : item.model;
+
+            return (
+              <div key={item.id || `${item.provider}-${item.model}-${item.connectionId || idx}`} className="py-2 space-y-1 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                    <span className="font-mono text-[11px] font-medium text-text-main truncate" title={titleText}>
+                      {item.model}
+                    </span>
+                    <span
+                      className={`shrink-0 inline-flex items-center rounded-full px-1.5 py-0.5 text-[10px] font-medium ${
+                        isStreaming
+                          ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                          : "bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                      }`}
+                    >
+                      {isStreaming ? translate("Streaming") : translate("POST")}
+                    </span>
+                    {item.attempt > 1 && (
+                      <span className="shrink-0 rounded-full bg-primary/15 text-primary px-1.5 py-0.5 text-[10px] font-medium tabular-nums">
+                        #{item.attempt}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {item.startedAt && (
+                      <span
+                        className={`text-[10px] font-mono font-medium tabular-nums ${durationColorClass(elapsedMs)}`}
+                        title={ttftMs != null ? `TTFT ${formatTtft(ttftMs)}` : undefined}
+                      >
+                        {formatDuration(elapsedMs)}
+                      </span>
+                    )}
+                    {canInterrupt && (
+                      <button
+                        type="button"
+                        onClick={() => handleInterrupt(item)}
+                        disabled={isInterrupting}
+                        title={
+                          isStreaming
+                            ? translate("Abort this upstream stream (output has already started)")
+                            : translate("Interrupt upstream and rotate to next key while keeping client waiting")
+                        }
+                        className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium transition-colors disabled:opacity-60 disabled:cursor-not-allowed ${
+                          isStreaming
+                            ? "bg-red-500/10 text-red-600 hover:bg-red-500/20 dark:text-red-400"
+                            : "bg-amber-500/15 text-amber-700 hover:bg-amber-500/25 dark:text-amber-300"
+                        }`}
+                      >
+                        {isInterrupting ? (
+                          <span>{translate("Interrupting...")}</span>
+                        ) : isStreaming ? (
+                          <span>{translate("Abort")}</span>
+                        ) : (
+                          <span>{translate("Interrupt & Retry")}</span>
+                        )}
+                      </button>
+                    )}
+                  </div>
                 </div>
-                <div className="text-[10px] text-text-muted truncate" title={item.account || getProviderLabel(item.provider)}>
+
+                <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[10px] text-text-muted">
                   {!providerFilter && <span>{getProviderLabel(item.provider)}</span>}
-                  {!providerFilter && item.account && <span> · </span>}
-                  {item.account && <span>{item.account}</span>}
+                  {!providerFilter && item.account && <span>·</span>}
+                  {item.account && <span className="truncate max-w-[140px]" title={item.account}>{item.account}</span>}
+                  {typeof item.stream === "boolean" && (
+                    <>
+                      <span>·</span>
+                      <span>{item.stream ? "STREAM" : "JSON"}</span>
+                    </>
+                  )}
+                  {item.msgCount > 0 && (
+                    <>
+                      <span>·</span>
+                      <span className="inline-flex items-center gap-0.5 tabular-nums">
+                        <span>{item.msgCount}</span>
+                        <span>{translate("msgs")}</span>
+                      </span>
+                    </>
+                  )}
+                  {item.toolCount > 0 && (
+                    <>
+                      <span>·</span>
+                      <span className="inline-flex items-center gap-0.5 tabular-nums">
+                        <span>{item.toolCount}</span>
+                        <span>{translate("tools")}</span>
+                      </span>
+                    </>
+                  )}
+                  {tokenLabel && (
+                    <>
+                      <span>·</span>
+                      <span className="tabular-nums">~{tokenLabel} tok</span>
+                    </>
+                  )}
+                  {item.imageCount > 0 && (
+                    <>
+                      <span>·</span>
+                      <span className="tabular-nums">{item.imageCount} img</span>
+                    </>
+                  )}
+                  {ttftMs != null && (
+                    <>
+                      <span>·</span>
+                      <span className="tabular-nums text-emerald-600 dark:text-emerald-400">TTFT {formatTtft(ttftMs)}</span>
+                    </>
+                  )}
+                  {item.endpoint && (
+                    <>
+                      <span>·</span>
+                      <span className="font-mono truncate max-w-[130px]" title={item.endpoint}>{item.endpoint}</span>
+                    </>
+                  )}
                 </div>
-              </div>
-              <div className="flex items-center gap-1 shrink-0 tabular-nums text-[10px] font-medium">
-                {item.posting > 0 && (
-                  <span className="inline-flex items-center gap-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 px-1.5 py-0.5" title="POST">
-                    <span>POST</span>
-                    <span>{item.posting}</span>
-                  </span>
-                )}
-                {item.streaming > 0 && (
-                  <span className="inline-flex items-center gap-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 px-1.5 py-0.5" title="Streaming">
-                    <span>{translate("Streaming")}</span>
-                    <span>{item.streaming}</span>
-                  </span>
+
+                {item.contextPreview && (
+                  <div
+                    className="rounded-[8px] bg-black/[0.03] dark:bg-white/[0.05] px-2 py-1 text-[10px] text-text-muted truncate"
+                    title={item.contextPreview}
+                  >
+                    {item.contextPreview}
+                  </div>
                 )}
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
 

@@ -17,6 +17,7 @@ import { trackPendingRequest, appendRequestLog, saveRequestDetail } from "@/lib/
 import { getExecutor } from "../executors/index.js";
 import { supportsGrokCliReasoningEffort } from "../config/grokCli.js";
 import { buildRequestDetail, extractRequestConfig } from "./chatCore/requestDetail.js";
+import { summarizeRequestContext } from "./chatCore/requestContext.js";
 import { formatThinkingSummary } from "./chatCore/providerThinkingSummary.js";
 import { handleForcedSSEToJson } from "./chatCore/sseToJsonHandler.js";
 import { handleNonStreamingResponse } from "./chatCore/nonStreamingHandler.js";
@@ -63,7 +64,7 @@ function emitChatStatus(onStatus, payload) {
   }
 }
 
-export async function handleChatCore({ body, modelInfo, credentials, accountChanged = false, log, onCredentialsRefreshed, onRequestSuccess, onDisconnect, clientRawRequest, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, customPromptPairs, reaAllowEnabled, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, providerThinking, providerOverrides, clientSignal = null, onStatus = null }) {
+export async function handleChatCore({ body, modelInfo, credentials, accountChanged = false, attempt = 1, log, onCredentialsRefreshed, onRequestSuccess, onDisconnect, clientRawRequest, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, customPromptPairs, reaAllowEnabled, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, providerThinking, providerOverrides, clientSignal = null, onStatus = null }) {
   const { provider, model } = modelInfo;
   const requestStartTime = Date.now();
   // Stable per-session color so all lines of one CLI conversation share a tag
@@ -386,11 +387,52 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
   if (targetFormat === FORMATS.CLAUDE) addDefaultThinking(translatedBody, provider, reasoning.policy);
 
   const executor = getExecutor(provider);
-  const pending = trackPendingRequest(model, provider, connectionId, true);
+  let interrupted = false;
+  const attemptAbortController = new AbortController();
+  const handleManualInterrupt = () => {
+    if (interrupted) return;
+    interrupted = true;
+    const abortErr = Object.assign(new Error("Interrupted by operator"), { name: "AbortError" });
+    attemptAbortController.abort(abortErr);
+  };
+  const isManuallyInterrupted = () => interrupted && !clientSignal?.aborted;
+  const makeInterruptedResult = () => ({
+    ...createErrorResult(499, "Interrupted by operator"),
+    interrupted: true,
+  });
+  const finishAsInterrupted = () => {
+    pending?.finish(false);
+    appendRequestLog({ model, provider, connectionId, status: "INTERRUPTED 499" }).catch(() => { });
+    if (log?.line) {
+      log.line(reqTag, "⚡", `INTERRUPTED · ${provider}/${model} · ${Date.now() - requestStartTime}ms → rotating`);
+    }
+    emitChatStatus(onStatus, {
+      phase: "interrupted",
+      provider,
+      model,
+      account: credentials?.connectionName || credentials?.connectionId?.slice(0, 8),
+      statusCode: 499,
+      durationMs: Date.now() - requestStartTime,
+      error: "Interrupted by operator",
+    });
+    return makeInterruptedResult();
+  };
+
+  const pendingMeta = summarizeRequestContext({
+    translatedBody,
+    body,
+    clientRawRequest,
+    stream,
+    attempt,
+  });
+  const pending = trackPendingRequest(model, provider, connectionId, true, false, {
+    meta: pendingMeta,
+    onInterrupt: handleManualInterrupt,
+  });
   const trackDone = () => pending?.finish();
   appendRequestLog({ model, provider, connectionId, status: "PENDING" }).catch(() => { });
 
-  const msgCount = translatedBody.messages?.length || translatedBody.input?.length || translatedBody.contents?.length || translatedBody.request?.contents?.length || 0;
+  const msgCount = pendingMeta.msgCount;
   log?.debug?.("REQUEST", `${provider.toUpperCase()} | ${model} | ${msgCount} msgs`);
 
   const streamController = createStreamController({
@@ -443,7 +485,7 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
   // Most executors return their registry format. Cursor AgentService is an
   // exception: it is decoded by the executor into OpenAI-compatible output.
   let providerResponseFormat = targetFormat;
-  const activeSignals = [streamController?.signal, clientSignal].filter(Boolean);
+  const activeSignals = [streamController?.signal, clientSignal, attemptAbortController.signal].filter(Boolean);
   const executeSignal = activeSignals.length === 0
     ? undefined
     : activeSignals.length === 1
@@ -496,6 +538,9 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
     }
     logTargetIfChanged(providerUrl, providerHeaders, finalBody);
   } catch (error) {
+    if (isManuallyInterrupted()) {
+      return finishAsInterrupted();
+    }
     const isAborted = executeSignal?.aborted === true || clientSignal?.aborted === true || error?.name === "AbortError";
     const targetBody = lastTargetRequest?.transformedBody || translatedBody || null;
     pending?.finish(true);
@@ -587,10 +632,21 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
     }
   }
 
+  if (isManuallyInterrupted()) {
+    return finishAsInterrupted();
+  }
+
   // Provider returned error
   if (!providerResponse.ok) {
     const { statusCode, message, resetsAtMs } = await parseUpstreamError(providerResponse, executor)
-      .finally(() => pending?.finish(true));
+      .finally(() => pending?.finish(!isManuallyInterrupted()));
+    if (isManuallyInterrupted()) {
+      appendRequestLog({ model, provider, connectionId, status: "INTERRUPTED 499" }).catch(() => { });
+      if (log?.line) {
+        log.line(reqTag, "⚡", `INTERRUPTED · ${provider}/${model} · ${Date.now() - requestStartTime}ms → rotating`);
+      }
+      return makeInterruptedResult();
+    }
     appendRequestLog({ model, provider, connectionId, status: `FAILED ${statusCode}` }).catch(() => { });
     saveRequestDetail(buildRequestDetail({
       provider, model, connectionId,
@@ -636,14 +692,24 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
   // non-stream OpenAI/native client behind a Responses upstream must also take
   // this path — handleForcedSSEToJson returns null when the body is not SSE.
   if (!clientRequestedStreaming && (providerRequiresStreaming || providerResponseFormat === FORMATS.OPENAI_RESPONSES || (provider === "opencode-zen" && finalBody?.stream === true))) {
-    const result = await handleForcedSSEToJson({ ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat, customToolNames, toolNameMap, trackDone, appendLog, clientSignal });
-    if (result) { streamController.handleComplete(); return result; }
+    const result = await handleForcedSSEToJson({ ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat, customToolNames, toolNameMap, trackDone, appendLog, clientSignal: executeSignal });
+    if (result) {
+      if (isManuallyInterrupted() && !result.success) {
+        streamController.handleComplete();
+        return makeInterruptedResult();
+      }
+      streamController.handleComplete();
+      return result;
+    }
   }
 
   // True non-streaming response
   if (!stream) {
-    const result = await handleNonStreamingResponse({ ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat, reqLogger, toolNameMap, customToolNames, trackDone, appendLog, clientSignal });
+    const result = await handleNonStreamingResponse({ ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat, reqLogger, toolNameMap, customToolNames, trackDone, appendLog, clientSignal: executeSignal });
     streamController.handleComplete();
+    if (isManuallyInterrupted() && !result?.success) {
+      return makeInterruptedResult();
+    }
     return result;
   }
 
@@ -656,7 +722,7 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
       onStreamComplete, onTerminal: trackDone, onStatus,
     });
   } catch (error) {
-    pending?.finish(true);
+    pending?.finish(!isManuallyInterrupted());
     throw error;
   }
 }

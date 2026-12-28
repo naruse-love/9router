@@ -288,7 +288,7 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
   const userAgent = request?.headers?.get("user-agent") || "";
   const effectiveSignal = signal ?? request?.signal ?? null;
 
-  const runChatCore = async (credentials, { skipClearAccountError = false, accountChanged = false } = {}) => {
+  const runChatCore = async (credentials, { skipClearAccountError = false, accountChanged = false, attempt = 1 } = {}) => {
     const refreshedCredentials = await checkAndRefreshToken(provider, credentials);
 
     // Ensure real project ID is available for providers that need it (P0 fix: cold miss)
@@ -309,6 +309,7 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
       body: { ...body, model: `${provider}/${model}` },
       modelInfo: { provider, model },
       accountChanged,
+      attempt,
       credentials: refreshedCredentials,
       log,
       clientRawRequest,
@@ -369,13 +370,18 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
       log,
       onStatus,
       attempt: async (credentials, { cycle = 0, index = 0 } = {}) => {
-        const { result } = await runChatCore(credentials, { skipClearAccountError: true, accountChanged: cycle > 0 || index > 0 });
+        const { result } = await runChatCore(credentials, {
+          skipClearAccountError: true,
+          accountChanged: cycle > 0 || index > 0,
+          attempt: cycle * 100 + index + 1,
+        });
         if (result.success) {
           return { ok: true, response: result.response };
         }
         return {
           ok: false,
           status: result.status ?? result.response?.status,
+          interrupted: result.interrupted === true,
           errorText: result.error || "",
           response: result.response,
         };
@@ -403,6 +409,10 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
 
   // Try with available accounts (fallback on errors)
   const excludeConnectionIds = new Set();
+  const MAX_INTERRUPTED_RETRIES = 20;
+  let interruptedAttempts = 0;
+  let interruptedRetry = false;
+  let attemptCount = 0;
   let lastError = null;
   let lastStatus = null;
   let lastHeaders = null;
@@ -411,7 +421,14 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
     if (effectiveSignal?.aborted) {
       return errorResponse(499, "Client closed request");
     }
-    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { requestedModel: requestedModel || model });
+    let credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { requestedModel: requestedModel || model });
+    // If a manual interrupt excluded the last eligible key (e.g. only 1 key configured,
+    // or all keys already cycled), wrap around and retry fresh instead of failing.
+    if ((!credentials || credentials.allRateLimited) && interruptedRetry && excludeConnectionIds.size > 0) {
+      excludeConnectionIds.clear();
+      credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { requestedModel: requestedModel || model });
+    }
+    interruptedRetry = false;
 
     // All accounts unavailable
     if (!credentials || credentials.allRateLimited) {
@@ -429,9 +446,40 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
       return errorResponse(lastStatus || HTTP_STATUS.SERVICE_UNAVAILABLE, lastError || "All accounts unavailable", lastHeaders);
     }
 
-    const { result, refreshedCredentials } = await runChatCore(credentials, { accountChanged: excludeConnectionIds.size > 0 });
+    attemptCount += 1;
+    const { result, refreshedCredentials } = await runChatCore(credentials, {
+      accountChanged: attemptCount > 1,
+      attempt: attemptCount,
+    });
 
     if (result.success) return result.response;
+    if (result.interrupted && !effectiveSignal?.aborted) {
+      interruptedAttempts += 1;
+      if (interruptedAttempts > MAX_INTERRUPTED_RETRIES) {
+        log.warn("CHAT", `[${provider}/${model}] Reached max manual interrupt retries (${MAX_INTERRUPTED_RETRIES})`);
+        return result.response || errorResponse(499, "Interrupted by operator");
+      }
+      log.info("CHAT", `⚡ [${provider}/${model}] Manually interrupted on ACC:${credentials.connectionName || credentials.connectionId?.slice(0, 8)} → rotating (#${interruptedAttempts})`);
+      if (typeof onStatus === "function") {
+        try {
+          onStatus({
+            phase: "fallback",
+            provider,
+            model,
+            account: credentials.connectionName || credentials.connectionId?.slice(0, 8),
+            statusCode: 499,
+            error: "Interrupted by operator",
+          });
+        } catch {
+          // Status callbacks must not disrupt rotation
+        }
+      }
+      excludeConnectionIds.add(credentials.connectionId);
+      interruptedRetry = true;
+      lastError = result.error;
+      lastStatus = result.status;
+      continue;
+    }
     if (result.status === 499 || effectiveSignal?.aborted) {
       return result.response || errorResponse(499, "Client closed request");
     }

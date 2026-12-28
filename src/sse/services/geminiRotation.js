@@ -212,8 +212,30 @@ export async function runGeminiRotation({
       }
 
       const failureStatus = result?.status ?? 500;
-      if (failureStatus === 499) {
+      const isInterrupted = result?.interrupted === true;
+      if (failureStatus === 499 && !isInterrupted) {
         return { status: "aborted" };
+      }
+      if (isInterrupted) {
+        if (signal?.aborted) return { status: "aborted" };
+        logEvent(log, "info", `Account ${connLabel} manually interrupted, rotating to next account`, {
+          connectionId: conn.id,
+          model,
+        });
+        emitStatus(onStatus, {
+          phase: "fallback",
+          provider: providerId,
+          model,
+          account: connLabel,
+          statusCode: 499,
+          error: "Interrupted by operator",
+        });
+        lastFailure = {
+          response: result?.response,
+          errorText: result?.errorText || "Interrupted by operator",
+          httpStatus: 499,
+        };
+        continue;
       }
 
       const failureText = result?.errorText || "";

@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { createStreamController, pipeWithDisconnect } from "../../open-sse/utils/streamHandler.js";
+import { summarizeRequestContext } from "../../open-sse/handlers/chatCore/requestContext.js";
 
 let tempDir;
 let db;
@@ -13,6 +14,7 @@ beforeEach(async () => {
   vi.stubGlobal("_dbAdapter", undefined);
   vi.stubGlobal("_pendingRequests", undefined);
   vi.stubGlobal("_pendingGroups", undefined);
+  vi.stubGlobal("_pendingReqSeq", 0);
   vi.stubGlobal("_connectionMapCache", undefined);
   vi.stubGlobal("_statsEmitter", undefined);
   vi.stubGlobal("_statsEmitTimers", undefined);
@@ -29,11 +31,23 @@ afterEach(() => {
 });
 
 describe("Live concurrency tracking", () => {
-  it("tracks posting -> streaming transitions and cleans up idempotently", async () => {
-    const req1 = db.trackPendingRequest("nvidia/nemotron-3.5-lightning-30b-a3b", "nvidia", "conn-1", true);
+  it("tracks posting -> streaming transitions, context meta, streamingAt, and cleans up idempotently", async () => {
+    const req1 = db.trackPendingRequest("nvidia/nemotron-3.5-lightning-30b-a3b", "nvidia", "conn-1", true, false, {
+      meta: {
+        msgCount: 4,
+        toolCount: 2,
+        estTokens: 1200,
+        stream: true,
+        attempt: 1,
+        endpoint: "/v1/chat/completions",
+        contextPreview: "hello\n\tworld " + "x".repeat(120),
+      },
+      onInterrupt: () => {},
+    });
     const req2 = db.trackPendingRequest("nvidia/nemotron-3.5-lightning-30b-a3b", "nvidia", "conn-2", true);
     const req3 = db.trackPendingRequest("gpt-4o", "openai", "conn-3", true);
 
+    expect(req1.id).toBeTruthy();
     expect(db.getConcurrencySnapshot()).toEqual({
       total: 3,
       posting: 3,
@@ -61,12 +75,22 @@ describe("Live concurrency tracking", () => {
     const active = await db.getActiveConcurrency();
     expect(active.total).toBe(3);
     expect(active.items).toHaveLength(3);
-    expect(active.items.find((i) => i.connectionId === "conn-1")).toMatchObject({
+    const item1 = active.items.find((i) => i.id === req1.id);
+    expect(item1).toMatchObject({
       provider: "nvidia",
-      total: 1,
-      posting: 0,
-      streaming: 1,
+      phase: "streaming",
+      interruptible: true,
+      interrupting: false,
+      msgCount: 4,
+      toolCount: 2,
+      estTokens: 1200,
+      stream: true,
+      attempt: 1,
+      endpoint: "/v1/chat/completions",
     });
+    expect(item1.streamingAt).toBeTypeOf("number");
+    expect(item1.contextPreview.length).toBeLessThanOrEqual(100);
+    expect(item1.contextPreview.startsWith("hello world ")).toBe(true);
 
     req1.finish();
     req1.finish(); // idempotent
@@ -87,6 +111,97 @@ describe("Live concurrency tracking", () => {
     });
     expect(global._pendingRequests.byModel).toEqual({});
     expect(global._pendingRequests.byAccount).toEqual({});
+  });
+
+  it("supports idempotent interruptPendingRequest and handles missing / non-interruptible entries", async () => {
+    const onInterrupt = vi.fn();
+    const interruptible = db.trackPendingRequest("m1", "nvidia", "c1", true, false, { onInterrupt });
+    const nonInterruptible = db.trackPendingRequest("m2", "nvidia", "c2", true);
+
+    expect(db.interruptPendingRequest("does-not-exist")).toEqual({ found: false });
+    expect(db.interruptPendingRequest(nonInterruptible.id)).toMatchObject({ found: true, interruptible: false });
+
+    expect(db.interruptPendingRequest(interruptible.id)).toMatchObject({
+      found: true,
+      interruptible: true,
+      interrupted: true,
+      phase: "posting",
+    });
+    expect(onInterrupt).toHaveBeenCalledTimes(1);
+    expect(onInterrupt).toHaveBeenCalledWith("posting");
+
+    // Second click is idempotent
+    expect(db.interruptPendingRequest(interruptible.id)).toMatchObject({
+      found: true,
+      interruptible: true,
+      alreadyInterrupting: true,
+    });
+    expect(onInterrupt).toHaveBeenCalledTimes(1);
+
+    const active = await db.getActiveConcurrency();
+    expect(active.items.find((i) => i.id === interruptible.id)?.interrupting).toBe(true);
+
+    interruptible.finish();
+    nonInterruptible.finish();
+  });
+
+  it("validates POST /api/usage/active/interrupt responses", async () => {
+    const { POST } = await import("@/app/api/usage/active/interrupt/route.js");
+    const makeReq = (body) => new Request("http://localhost:20128/api/usage/active/interrupt", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+
+    expect((await POST(makeReq({}))).status).toBe(400);
+    expect((await POST(makeReq({ id: "missing" }))).status).toBe(404);
+
+    const nonInt = db.trackPendingRequest("m1", "nvidia", "c1", true);
+    expect((await POST(makeReq({ id: nonInt.id }))).status).toBe(409);
+    nonInt.finish();
+
+    const onInterrupt = vi.fn();
+    const intReq = db.trackPendingRequest("m1", "nvidia", "c1", true, false, { onInterrupt });
+    const res = await POST(makeReq({ id: intReq.id }));
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ ok: true, id: intReq.id, phase: "posting" });
+    expect(onInterrupt).toHaveBeenCalledTimes(1);
+    intReq.finish();
+  });
+
+  it("summarizes request context safely without counting base64 blobs as text tokens", () => {
+    const fakeBase64 = "data:image/png;base64," + "A".repeat(4000);
+    const summary = summarizeRequestContext({
+      translatedBody: {
+        messages: [
+          { role: "system", content: "You are helpful." },
+          {
+            role: "user",
+            content: [
+              { type: "text", text: "Describe   this\nimage please" },
+              { type: "image_url", image_url: { url: fakeBase64 } },
+            ],
+          },
+        ],
+        tools: [{ type: "function", function: { name: "search" } }],
+      },
+      body: { model: "my-combo" },
+      clientRawRequest: { endpoint: "/v1/chat/completions", body: { model: "my-combo" } },
+      stream: true,
+      attempt: 2,
+    });
+
+    expect(summary).toMatchObject({
+      msgCount: 2,
+      toolCount: 1,
+      imageCount: 1,
+      stream: true,
+      attempt: 2,
+      endpoint: "/v1/chat/completions",
+      clientModel: "my-combo",
+      contextPreview: "Describe this image please",
+    });
+    expect(summary.estTokens).toBeLessThan(400);
   });
 
   it("maps account display names without leaking api keys", async () => {
