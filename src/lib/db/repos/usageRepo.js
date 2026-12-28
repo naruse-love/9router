@@ -12,6 +12,8 @@ function maskApiKey(key) {
 }
 
 const PENDING_IDLE_TIMEOUT_MS = 15 * 60 * 1000;
+const SESSION_IDLE_TTL_MS = 5 * 60 * 1000;
+const MAX_PINNED_SESSIONS = 100;
 const ERROR_HIGHLIGHT_MS = 10 * 1000;
 const RING_CAP = 50;
 const RECENT_REQUEST_LIMIT = 20;
@@ -28,6 +30,8 @@ if (!global._statsEmitter) {
   global._statsEmitter.setMaxListeners(50);
 }
 if (!global._pendingGroups) global._pendingGroups = new Map();
+if (!global._pinnedSessions) global._pinnedSessions = new Map();
+if (!global._pinnedSessionCleanup) global._pinnedSessionCleanup = { timer: null };
 if (!global._recentRing) global._recentRing = { items: [], initialized: false };
 if (!global._connectionMapCache) global._connectionMapCache = { map: {}, ts: 0 };
 if (!global._statsEmitTimers) global._statsEmitTimers = { pending: null, update: null };
@@ -35,6 +39,8 @@ if (!global._statsEmitTimers) global._statsEmitTimers = { pending: null, update:
 const pendingRequests = global._pendingRequests;
 const lastErrorProvider = global._lastErrorProvider;
 const pendingGroups = global._pendingGroups;
+const pinnedSessions = global._pinnedSessions;
+const pinnedSessionCleanup = global._pinnedSessionCleanup;
 const recentRing = global._recentRing;
 const connCache = global._connectionMapCache;
 const statsEmitTimers = global._statsEmitTimers;
@@ -202,12 +208,182 @@ export function getConcurrencySnapshot() {
   return { total, posting, streaming, providers };
 }
 
+function clearSessionCleanupTimer() {
+  if (pinnedSessionCleanup.timer) {
+    clearTimeout(pinnedSessionCleanup.timer);
+    pinnedSessionCleanup.timer = null;
+  }
+}
+
+function scheduleSessionCleanup() {
+  clearSessionCleanupTimer();
+  let earliest = Infinity;
+  for (const session of pinnedSessions.values()) {
+    if (session.activeCount === 0 && session.expiresAt && session.expiresAt < earliest) {
+      earliest = session.expiresAt;
+    }
+  }
+  if (!Number.isFinite(earliest)) return;
+  const delayMs = Math.max(50, earliest - Date.now());
+  pinnedSessionCleanup.timer = setTimeout(() => {
+    pinnedSessionCleanup.timer = null;
+    if (pruneExpiredSessions(Date.now()) > 0) {
+      scheduleStatsEvent("pending", 50);
+    }
+    scheduleSessionCleanup();
+  }, delayMs);
+  pinnedSessionCleanup.timer.unref?.();
+}
+
+function pruneExpiredSessions(now = Date.now()) {
+  let removed = 0;
+  for (const [id, session] of pinnedSessions) {
+    if (session.activeCount === 0 && session.expiresAt && session.expiresAt <= now) {
+      pinnedSessions.delete(id);
+      removed += 1;
+    }
+  }
+  return removed;
+}
+
+function sanitizeSessionInfo(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const explicitKey = typeof raw.explicitKey === "string" && raw.explicitKey ? raw.explicitKey.slice(0, 80) : null;
+  const firstUserHash = typeof raw.firstUserHash === "string" && raw.firstUserHash ? raw.firstUserHash.slice(0, 32) : null;
+  const firstAssistantHash = typeof raw.firstAssistantHash === "string" && raw.firstAssistantHash ? raw.firstAssistantHash.slice(0, 32) : null;
+  if (!explicitKey && !firstUserHash) return null;
+  const cleanStr = (v, max) => (typeof v === "string" && v ? v.replace(/[\x00-\x1f\x7f]/g, " ").replace(/\s+/g, " ").trim().slice(0, max) : null);
+  return {
+    explicitKey,
+    firstUserHash,
+    firstAssistantHash,
+    name: cleanStr(raw.name, 40),
+    fullName: cleanStr(raw.fullName, 140),
+  };
+}
+
+function findMatchingPinnedSession(info) {
+  if (info.explicitKey) {
+    for (const session of pinnedSessions.values()) {
+      if (session.explicitKey === info.explicitKey) return session;
+    }
+    return null;
+  }
+
+  if (info.firstUserHash && info.firstAssistantHash) {
+    for (const session of pinnedSessions.values()) {
+      if (!session.explicitKey && session.firstUserHash === info.firstUserHash && session.firstAssistantHash === info.firstAssistantHash) {
+        return session;
+      }
+    }
+    // Promote an unbound turn-1 session matching the same first user message.
+    let latestUnbound = null;
+    for (const session of pinnedSessions.values()) {
+      if (!session.explicitKey && session.firstUserHash === info.firstUserHash && !session.firstAssistantHash) {
+        if (!latestUnbound || session.lastActivityAt > latestUnbound.lastActivityAt) latestUnbound = session;
+      }
+    }
+    if (latestUnbound) {
+      latestUnbound.firstAssistantHash = info.firstAssistantHash;
+      return latestUnbound;
+    }
+    return null;
+  }
+
+  if (info.firstUserHash) {
+    let latestUnbound = null;
+    for (const session of pinnedSessions.values()) {
+      if (!session.explicitKey && session.firstUserHash === info.firstUserHash && !session.firstAssistantHash) {
+        if (!latestUnbound || session.lastActivityAt > latestUnbound.lastActivityAt) latestUnbound = session;
+      }
+    }
+    return latestUnbound;
+  }
+  return null;
+}
+
+function evictOldestIdleSessionIfFull() {
+  if (pinnedSessions.size < MAX_PINNED_SESSIONS) return;
+  let candidate = null;
+  for (const session of pinnedSessions.values()) {
+    if (session.activeCount !== 0) continue;
+    if (!candidate || session.lastActivityAt < candidate.lastActivityAt) candidate = session;
+  }
+  if (candidate) pinnedSessions.delete(candidate.id);
+}
+
+function bindPinnedSession(rawInfo, { model, provider, connectionId, attempt = 1, now = Date.now() }) {
+  const info = sanitizeSessionInfo(rawInfo);
+  if (!info) return null;
+
+  pruneExpiredSessions(now);
+  let session = findMatchingPinnedSession(info);
+
+  if (!session) {
+    evictOldestIdleSessionIfFull();
+    const seq = ++global._pendingReqSeq;
+    const id = `s-${now.toString(36)}-${seq.toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+    session = {
+      id,
+      explicitKey: info.explicitKey,
+      firstUserHash: info.firstUserHash,
+      firstAssistantHash: info.firstAssistantHash,
+      name: info.name,
+      fullName: info.fullName,
+      createdAt: now,
+      lastActivityAt: now,
+      expiresAt: null,
+      activeCount: 0,
+      requests: 0,
+      retries: 0,
+      lastProvider: provider || "unknown",
+      lastModel: model || "unknown",
+      lastConnectionId: connectionId || null,
+      providers: new Set(),
+    };
+    pinnedSessions.set(id, session);
+  } else {
+    if (!session.name && info.name) session.name = info.name;
+    if (!session.fullName && info.fullName) session.fullName = info.fullName;
+    if (!session.firstUserHash && info.firstUserHash) session.firstUserHash = info.firstUserHash;
+  }
+
+  session.activeCount += 1;
+  session.expiresAt = null;
+  session.lastActivityAt = now;
+  session.lastProvider = provider || "unknown";
+  session.lastModel = model || "unknown";
+  session.lastConnectionId = connectionId || null;
+  session.providers.add((provider || "unknown").toLowerCase());
+  if (Number(attempt) > 1) session.retries += 1;
+  else session.requests += 1;
+  scheduleSessionCleanup();
+  return session;
+}
+
+export function dismissPinnedSession(id) {
+  if (!id || typeof id !== "string") return { found: false };
+  pruneExpiredSessions(Date.now());
+  const session = pinnedSessions.get(id);
+  if (!session) return { found: false };
+  if (session.activeCount > 0) return { found: true, dismissed: false, active: true };
+  pinnedSessions.delete(id);
+  scheduleSessionCleanup();
+  scheduleStatsEvent("pending", 50);
+  return { found: true, dismissed: true };
+}
+
 export async function getActiveConcurrency(limit = 100) {
+  const now = Date.now();
+  pruneExpiredSessions(now);
   const snapshot = getConcurrencySnapshot();
-  if (snapshot.total === 0) return { ...snapshot, items: [] };
+  if (snapshot.total === 0 && pinnedSessions.size === 0) {
+    return { ...snapshot, items: [], sessions: [] };
+  }
 
   const connectionMap = await getConnectionMapCached();
   const items = [];
+  const sessionPhaseCounts = new Map();
 
   for (const group of pendingGroups.values()) {
     if (!group.requests.size) continue;
@@ -219,8 +395,15 @@ export async function getActiveConcurrency(limit = 100) {
     for (const entry of group.requests) {
       if (typeof entry !== "object" || !entry) continue;
       const isStreaming = entry.phase === "streaming";
+      if (entry.sessionId) {
+        const counts = sessionPhaseCounts.get(entry.sessionId) ?? { posting: 0, streaming: 0 };
+        if (isStreaming) counts.streaming += 1;
+        else counts.posting += 1;
+        sessionPhaseCounts.set(entry.sessionId, counts);
+      }
       items.push({
         id: entry.id || null,
+        sessionId: entry.sessionId || null,
         provider: group.provider || "unknown",
         model: group.model || "unknown",
         connectionId,
@@ -237,7 +420,38 @@ export async function getActiveConcurrency(limit = 100) {
 
   // Show the longest-running requests first so stuck calls are immediately actionable.
   items.sort((a, b) => (a.startedAt || Infinity) - (b.startedAt || Infinity) || a.provider.localeCompare(b.provider) || a.model.localeCompare(b.model));
-  return { ...snapshot, items: items.slice(0, limit) };
+
+  const sessions = [];
+  for (const session of pinnedSessions.values()) {
+    const counts = sessionPhaseCounts.get(session.id) || { posting: 0, streaming: 0 };
+    const lastConnId = session.lastConnectionId;
+    sessions.push({
+      id: session.id,
+      name: session.name || null,
+      fullName: session.fullName || null,
+      activeCount: session.activeCount,
+      posting: counts.posting,
+      streaming: counts.streaming,
+      requests: session.requests,
+      retries: session.retries,
+      lastProvider: session.lastProvider,
+      lastModel: session.lastModel,
+      lastAccount: lastConnId ? (connectionMap[lastConnId] || `Account ${String(lastConnId).slice(0, 8)}...`) : null,
+      providers: [...session.providers],
+      lastActivityAt: session.lastActivityAt,
+      expiresAt: session.activeCount === 0 ? session.expiresAt : null,
+    });
+  }
+
+  // Active sessions pinned at top, then most recently active idle sessions.
+  sessions.sort((a, b) => {
+    const aActive = a.activeCount > 0 ? 1 : 0;
+    const bActive = b.activeCount > 0 ? 1 : 0;
+    if (aActive !== bActive) return bActive - aActive;
+    return (b.lastActivityAt || 0) - (a.lastActivityAt || 0);
+  });
+
+  return { ...snapshot, items: items.slice(0, limit), sessions };
 }
 
 export function interruptPendingRequest(id) {
@@ -313,6 +527,18 @@ export function trackPendingRequest(model, provider, connectionId, started, erro
   const finish = (failed = false) => {
     if (!group.requests.delete(entry)) return;
     clearTimeout(timer);
+    if (entry.sessionId) {
+      const session = pinnedSessions.get(entry.sessionId);
+      if (session) {
+        const now = Date.now();
+        session.activeCount = Math.max(0, session.activeCount - 1);
+        session.lastActivityAt = now;
+        if (session.activeCount === 0) {
+          session.expiresAt = now + SESSION_IDLE_TTL_MS;
+          scheduleSessionCleanup();
+        }
+      }
+    }
     if (failed && provider) {
       lastErrorProvider.provider = provider.toLowerCase();
       lastErrorProvider.ts = Date.now();
@@ -326,16 +552,28 @@ export function trackPendingRequest(model, provider, connectionId, started, erro
       statsEmitter.emit("activity");
     }
   };
+  const now = Date.now();
+  const sanitizedMeta = sanitizePendingMeta(options?.meta);
+  const pinnedSession = options?.meta?.sessionInfo
+    ? bindPinnedSession(options.meta.sessionInfo, {
+      model,
+      provider,
+      connectionId,
+      attempt: sanitizedMeta?.attempt || 1,
+      now,
+    })
+    : null;
   const seq = ++global._pendingReqSeq;
-  const id = `r-${Date.now().toString(36)}-${seq.toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  const id = `r-${now.toString(36)}-${seq.toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
   entry = {
     id,
+    sessionId: pinnedSession?.id || null,
     phase: "posting",
-    startedAt: Date.now(),
+    startedAt: now,
     streamingAt: null,
     interrupting: false,
     onInterrupt: typeof options?.onInterrupt === "function" ? options.onInterrupt : null,
-    meta: sanitizePendingMeta(options?.meta),
+    meta: sanitizedMeta,
     finish,
   };
   const timer = setTimeout(finish, PENDING_IDLE_TIMEOUT_MS);
@@ -345,16 +583,27 @@ export function trackPendingRequest(model, provider, connectionId, started, erro
   if (group.requests.size === 1) statsEmitter.emit("activity");
   return {
     id,
+    sessionId: pinnedSession?.id || null,
     finish,
     touch() {
-      if (group.requests.has(entry)) timer.refresh?.();
+      if (!group.requests.has(entry)) return;
+      timer.refresh?.();
+      if (entry.sessionId) {
+        const session = pinnedSessions.get(entry.sessionId);
+        if (session) session.lastActivityAt = Date.now();
+      }
     },
     markStreaming() {
       if (!group.requests.has(entry)) return;
       timer.refresh?.();
       if (entry.phase === "streaming") return;
+      const streamingAt = Date.now();
       entry.phase = "streaming";
-      entry.streamingAt = Date.now();
+      entry.streamingAt = streamingAt;
+      if (entry.sessionId) {
+        const session = pinnedSessions.get(entry.sessionId);
+        if (session) session.lastActivityAt = streamingAt;
+      }
       scheduleStatsEvent("pending");
     },
     setInterruptHandler(fn) {

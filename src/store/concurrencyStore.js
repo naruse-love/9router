@@ -13,6 +13,7 @@ const EMPTY_STATE = {
   streaming: 0,
   providers: [],
   items: [],
+  sessions: [],
 };
 
 let sharedEventSource = null;
@@ -27,6 +28,7 @@ function normalizeSnapshot(raw) {
     streaming: Number(raw.streaming) || 0,
     providers: Array.isArray(raw.providers) ? raw.providers : [],
     items: Array.isArray(raw.items) ? raw.items : [],
+    sessions: Array.isArray(raw.sessions) ? raw.sessions : [],
   };
 }
 

@@ -25,6 +25,14 @@ function formatDuration(ms) {
   return `${h}h ${String(m).padStart(2, "0")}m`;
 }
 
+function formatCountdown(ms) {
+  if (!Number.isFinite(ms) || ms <= 0) return "0:00";
+  const totalSec = Math.ceil(ms / 1000);
+  const m = Math.floor(totalSec / 60);
+  const s = totalSec % 60;
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
+
 function formatTtft(ms) {
   if (!Number.isFinite(ms) || ms < 0) return "";
   if (ms < 1000) return `${Math.round(ms)}ms`;
@@ -68,9 +76,157 @@ StatusDot.propTypes = {
   size: PropTypes.oneOf(["xs", "sm"]),
 };
 
-function ConcurrencyPopover({ connected, total, posting, streaming, providers, items, providerFilter = null, onClose }) {
+function ActiveRequestRow({ item, now, providerFilter, pendingIds, onInterrupt, compact = false }) {
+  const isStreaming = item.phase === "streaming";
+  const elapsedMs = item.startedAt ? Math.max(0, now - item.startedAt) : 0;
+  const ttftMs = item.startedAt && item.streamingAt ? Math.max(0, item.streamingAt - item.startedAt) : null;
+  const isInterrupting = item.interrupting || Boolean(pendingIds[item.id]);
+  const canInterrupt = Boolean(item.id) && item.interruptible;
+  const tokenLabel = formatTokens(item.estTokens);
+  const titleText = item.clientModel && item.clientModel !== item.model
+    ? `${item.clientModel} → ${item.model}`
+    : item.model;
+
+  return (
+    <div className={`${compact ? "py-1.5" : "py-2"} space-y-1 text-xs`}>
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5 min-w-0 flex-1">
+          <span className="font-mono text-[11px] font-medium text-text-main truncate" title={titleText}>
+            {item.model}
+          </span>
+          <span
+            className={`shrink-0 inline-flex items-center rounded-full px-1.5 py-0.5 text-[10px] font-medium ${
+              isStreaming
+                ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                : "bg-amber-500/15 text-amber-700 dark:text-amber-300"
+            }`}
+          >
+            {isStreaming ? translate("Streaming") : translate("POST")}
+          </span>
+          {item.attempt > 1 && (
+            <span className="shrink-0 rounded-full bg-primary/15 text-primary px-1.5 py-0.5 text-[10px] font-medium tabular-nums">
+              #{item.attempt}
+            </span>
+          )}
+        </div>
+
+        <div className="flex items-center gap-1.5 shrink-0">
+          {item.startedAt && (
+            <span
+              className={`text-[10px] font-mono font-medium tabular-nums ${durationColorClass(elapsedMs)}`}
+              title={ttftMs != null ? `TTFT ${formatTtft(ttftMs)}` : undefined}
+            >
+              {formatDuration(elapsedMs)}
+            </span>
+          )}
+          {canInterrupt && (
+            <button
+              type="button"
+              onClick={() => onInterrupt(item)}
+              disabled={isInterrupting}
+              title={
+                isStreaming
+                  ? translate("Abort this upstream stream (output has already started)")
+                  : translate("Interrupt upstream and rotate to next key while keeping client waiting")
+              }
+              className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium transition-colors disabled:opacity-60 disabled:cursor-not-allowed ${
+                isStreaming
+                  ? "bg-red-500/10 text-red-600 hover:bg-red-500/20 dark:text-red-400"
+                  : "bg-amber-500/15 text-amber-700 hover:bg-amber-500/25 dark:text-amber-300"
+              }`}
+            >
+              {isInterrupting ? (
+                <span>{translate("Interrupting...")}</span>
+              ) : isStreaming ? (
+                <span>{translate("Abort")}</span>
+              ) : (
+                <span>{translate("Interrupt & Retry")}</span>
+              )}
+            </button>
+          )}
+        </div>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[10px] text-text-muted">
+        {!providerFilter && <span>{getProviderLabel(item.provider)}</span>}
+        {!providerFilter && item.account && <span>·</span>}
+        {item.account && <span className="truncate max-w-[140px]" title={item.account}>{item.account}</span>}
+        {typeof item.stream === "boolean" && (
+          <>
+            <span>·</span>
+            <span>{item.stream ? "STREAM" : "JSON"}</span>
+          </>
+        )}
+        {item.msgCount > 0 && (
+          <>
+            <span>·</span>
+            <span className="inline-flex items-center gap-0.5 tabular-nums">
+              <span>{item.msgCount}</span>
+              <span>{translate("msgs")}</span>
+            </span>
+          </>
+        )}
+        {item.toolCount > 0 && (
+          <>
+            <span>·</span>
+            <span className="inline-flex items-center gap-0.5 tabular-nums">
+              <span>{item.toolCount}</span>
+              <span>{translate("tools")}</span>
+            </span>
+          </>
+        )}
+        {tokenLabel && (
+          <>
+            <span>·</span>
+            <span className="tabular-nums">~{tokenLabel} tok</span>
+          </>
+        )}
+        {item.imageCount > 0 && (
+          <>
+            <span>·</span>
+            <span className="tabular-nums">{item.imageCount} img</span>
+          </>
+        )}
+        {ttftMs != null && (
+          <>
+            <span>·</span>
+            <span className="tabular-nums text-emerald-600 dark:text-emerald-400">TTFT {formatTtft(ttftMs)}</span>
+          </>
+        )}
+        {item.endpoint && (
+          <>
+            <span>·</span>
+            <span className="font-mono truncate max-w-[130px]" title={item.endpoint}>{item.endpoint}</span>
+          </>
+        )}
+      </div>
+
+      {item.contextPreview && (
+        <div
+          className="rounded-[8px] bg-black/[0.03] dark:bg-white/[0.05] px-2 py-1 text-[10px] text-text-muted truncate"
+          title={item.contextPreview}
+        >
+          {item.contextPreview}
+        </div>
+      )}
+    </div>
+  );
+}
+
+ActiveRequestRow.propTypes = {
+  item: PropTypes.object.isRequired,
+  now: PropTypes.number.isRequired,
+  providerFilter: PropTypes.string,
+  pendingIds: PropTypes.object.isRequired,
+  onInterrupt: PropTypes.func.isRequired,
+  compact: PropTypes.bool,
+};
+
+function ConcurrencyPopover({ connected, total, posting, streaming, providers, items, sessions, providerFilter = null, onClose }) {
   const [now, setNow] = useState(() => Date.now());
   const [pendingIds, setPendingIds] = useState(() => ({}));
+  const [dismissingIds, setDismissingIds] = useState(() => ({}));
+  const [collapsedIds, setCollapsedIds] = useState(() => ({}));
   const [actionError, setActionError] = useState("");
   const errorTimerRef = useRef(null);
 
@@ -82,17 +238,43 @@ function ConcurrencyPopover({ connected, total, posting, streaming, providers, i
     };
   }, []);
 
+  const filterKey = providerFilter ? providerFilter.toLowerCase() : null;
+
   const filteredProviders = useMemo(() => {
-    if (!providerFilter) return providers;
-    const key = providerFilter.toLowerCase();
-    return providers.filter((p) => (p.provider || "").toLowerCase() === key);
-  }, [providers, providerFilter]);
+    if (!filterKey) return providers;
+    return providers.filter((p) => (p.provider || "").toLowerCase() === filterKey);
+  }, [providers, filterKey]);
 
   const filteredItems = useMemo(() => {
-    if (!providerFilter) return items;
-    const key = providerFilter.toLowerCase();
-    return items.filter((item) => (item.provider || "").toLowerCase() === key);
-  }, [items, providerFilter]);
+    if (!filterKey) return items;
+    return items.filter((item) => (item.provider || "").toLowerCase() === filterKey);
+  }, [items, filterKey]);
+
+  const itemsBySession = useMemo(() => {
+    const map = new Map();
+    for (const item of filteredItems) {
+      if (!item.sessionId) continue;
+      const list = map.get(item.sessionId) ?? [];
+      list.push(item);
+      map.set(item.sessionId, list);
+    }
+    return map;
+  }, [filteredItems]);
+
+  const visibleSessions = useMemo(() => {
+    return sessions.filter((s) => {
+      if (s.activeCount === 0 && s.expiresAt && s.expiresAt <= now) return false;
+      if (!filterKey) return true;
+      const provs = Array.isArray(s.providers) ? s.providers : [];
+      return provs.includes(filterKey) || (s.lastProvider || "").toLowerCase() === filterKey;
+    });
+  }, [sessions, filterKey, now]);
+
+  const visibleSessionIdSet = useMemo(() => new Set(visibleSessions.map((s) => s.id)), [visibleSessions]);
+
+  const ungroupedItems = useMemo(() => {
+    return filteredItems.filter((item) => !item.sessionId || !visibleSessionIdSet.has(item.sessionId));
+  }, [filteredItems, visibleSessionIdSet]);
 
   const showError = (msg) => {
     setActionError(msg);
@@ -126,11 +308,43 @@ function ConcurrencyPopover({ connected, total, posting, streaming, providers, i
     }
   };
 
+  const handleDismissSession = async (session) => {
+    if (!session?.id || session.activeCount > 0 || dismissingIds[session.id]) return;
+    setActionError("");
+    setDismissingIds((prev) => ({ ...prev, [session.id]: true }));
+    try {
+      const res = await fetch("/api/usage/active/sessions/dismiss", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: session.id }),
+      });
+      if (!res.ok && res.status !== 404) {
+        const data = await res.json().catch(() => ({}));
+        showError(data?.error || `HTTP ${res.status}`);
+      }
+    } catch (err) {
+      showError(err?.message || "Dismiss failed");
+    } finally {
+      setDismissingIds((prev) => {
+        if (!prev[session.id]) return prev;
+        const next = { ...prev };
+        delete next[session.id];
+        return next;
+      });
+    }
+  };
+
+  const toggleCollapse = (sessionId) => {
+    setCollapsedIds((prev) => ({ ...prev, [sessionId]: !prev[sessionId] }));
+  };
+
+  const isEmpty = visibleSessions.length === 0 && ungroupedItems.length === 0;
+
   return (
     <div
       role="dialog"
       aria-label="Live Concurrency"
-      className="fixed right-3 top-14 z-50 w-[420px] max-w-[calc(100vw-24px)] rounded-[16px] lg-menu p-3 sm:absolute sm:right-0 sm:top-full sm:mt-2"
+      className="fixed right-3 top-14 z-50 w-[430px] max-w-[calc(100vw-24px)] rounded-[16px] lg-menu p-3 sm:absolute sm:right-0 sm:top-full sm:mt-2"
     >
       <div className="flex items-center justify-between gap-2 pb-2 border-b border-border/60">
         <div className="flex items-center gap-2 min-w-0">
@@ -180,148 +394,182 @@ function ConcurrencyPopover({ connected, total, posting, streaming, providers, i
         </div>
       )}
 
-      {filteredItems.length === 0 ? (
+      {isEmpty ? (
         <div className="py-4 text-center text-xs text-text-muted">
           {translate("No active sessions")}
         </div>
       ) : (
-        <div className="max-h-72 overflow-y-auto divide-y divide-border/40 pr-0.5 custom-scrollbar">
-          {filteredItems.map((item, idx) => {
-            const isStreaming = item.phase === "streaming";
-            const elapsedMs = item.startedAt ? Math.max(0, now - item.startedAt) : 0;
-            const ttftMs = item.startedAt && item.streamingAt ? Math.max(0, item.streamingAt - item.startedAt) : null;
-            const isInterrupting = item.interrupting || Boolean(pendingIds[item.id]);
-            const canInterrupt = Boolean(item.id) && item.interruptible;
-            const tokenLabel = formatTokens(item.estTokens);
-            const titleText = item.clientModel && item.clientModel !== item.model
-              ? `${item.clientModel} → ${item.model}`
-              : item.model;
+        <div className="max-h-[420px] overflow-y-auto space-y-2 pr-0.5 custom-scrollbar">
+          {visibleSessions.length > 0 && (
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-[10px] font-semibold text-text-muted uppercase tracking-wide px-0.5">
+                <span className="inline-flex items-center gap-1">
+                  <span className="material-symbols-outlined text-[12px]">push_pin</span>
+                  <span>{translate("Pinned Sessions")}</span>
+                </span>
+                <span className="tabular-nums">{visibleSessions.length}</span>
+              </div>
 
-            return (
-              <div key={item.id || `${item.provider}-${item.model}-${item.connectionId || idx}`} className="py-2 space-y-1 text-xs">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5 min-w-0 flex-1">
-                    <span className="font-mono text-[11px] font-medium text-text-main truncate" title={titleText}>
-                      {item.model}
-                    </span>
-                    <span
-                      className={`shrink-0 inline-flex items-center rounded-full px-1.5 py-0.5 text-[10px] font-medium ${
-                        isStreaming
-                          ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
-                          : "bg-amber-500/15 text-amber-700 dark:text-amber-300"
-                      }`}
-                    >
-                      {isStreaming ? translate("Streaming") : translate("POST")}
-                    </span>
-                    {item.attempt > 1 && (
-                      <span className="shrink-0 rounded-full bg-primary/15 text-primary px-1.5 py-0.5 text-[10px] font-medium tabular-nums">
-                        #{item.attempt}
-                      </span>
-                    )}
-                  </div>
+              {visibleSessions.map((session) => {
+                const sessionItems = itemsBySession.get(session.id) || [];
+                const activeCount = filterKey ? sessionItems.length : session.activeCount;
+                const isActive = activeCount > 0;
+                const sessionPosting = filterKey
+                  ? sessionItems.filter((i) => i.phase !== "streaming").length
+                  : session.posting;
+                const sessionStreaming = filterKey
+                  ? sessionItems.filter((i) => i.phase === "streaming").length
+                  : session.streaming;
+                const isCollapsed = Boolean(collapsedIds[session.id]);
+                const remainingMs = !isActive && session.expiresAt ? Math.max(0, session.expiresAt - now) : null;
+                const displayName = session.name || `${translate("Session")} · ${session.lastModel}`;
+                const fullTitle = session.fullName || session.name || session.lastModel;
 
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    {item.startedAt && (
-                      <span
-                        className={`text-[10px] font-mono font-medium tabular-nums ${durationColorClass(elapsedMs)}`}
-                        title={ttftMs != null ? `TTFT ${formatTtft(ttftMs)}` : undefined}
-                      >
-                        {formatDuration(elapsedMs)}
-                      </span>
-                    )}
-                    {canInterrupt && (
+                return (
+                  <div
+                    key={session.id}
+                    className={`rounded-[12px] border px-2.5 py-2 transition-colors ${
+                      isActive
+                        ? sessionStreaming > 0
+                          ? "border-emerald-500/30 bg-emerald-500/[0.04]"
+                          : "border-amber-500/30 bg-amber-500/[0.04]"
+                        : "border-border/60 bg-black/[0.02] dark:bg-white/[0.03]"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
                       <button
                         type="button"
-                        onClick={() => handleInterrupt(item)}
-                        disabled={isInterrupting}
-                        title={
-                          isStreaming
-                            ? translate("Abort this upstream stream (output has already started)")
-                            : translate("Interrupt upstream and rotate to next key while keeping client waiting")
-                        }
-                        className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium transition-colors disabled:opacity-60 disabled:cursor-not-allowed ${
-                          isStreaming
-                            ? "bg-red-500/10 text-red-600 hover:bg-red-500/20 dark:text-red-400"
-                            : "bg-amber-500/15 text-amber-700 hover:bg-amber-500/25 dark:text-amber-300"
-                        }`}
+                        onClick={() => isActive && toggleCollapse(session.id)}
+                        className={`flex items-center gap-1.5 min-w-0 flex-1 text-left ${isActive ? "cursor-pointer" : "cursor-default"}`}
+                        title={fullTitle}
                       >
-                        {isInterrupting ? (
-                          <span>{translate("Interrupting...")}</span>
-                        ) : isStreaming ? (
-                          <span>{translate("Abort")}</span>
-                        ) : (
-                          <span>{translate("Interrupt & Retry")}</span>
-                        )}
+                        <StatusDot total={activeCount} streaming={sessionStreaming} connected={connected} size="xs" />
+                        <span className="text-[11px] font-semibold text-text-main truncate">
+                          {displayName}
+                        </span>
                       </button>
+
+                      <div className="flex items-center gap-1 shrink-0 tabular-nums text-[10px]">
+                        {isActive ? (
+                          <>
+                            {sessionPosting > 0 && (
+                              <span className="rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 px-1.5 py-0.5 font-medium">
+                                {sessionPosting} {translate("POST")}
+                              </span>
+                            )}
+                            {sessionStreaming > 0 && (
+                              <span className="rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 px-1.5 py-0.5 font-medium">
+                                {sessionStreaming} {translate("Streaming")}
+                              </span>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => toggleCollapse(session.id)}
+                              className="p-0.5 rounded hover:bg-black/5 dark:hover:bg-white/10 text-text-muted"
+                              aria-label={isCollapsed ? "Expand session" : "Collapse session"}
+                            >
+                              <span className="material-symbols-outlined text-[14px] leading-none">
+                                {isCollapsed ? "expand_more" : "expand_less"}
+                              </span>
+                            </button>
+                          </>
+                        ) : (
+                          <>
+                            {remainingMs != null && (
+                              <span
+                                className={`font-mono ${remainingMs < 60000 ? "text-amber-600 dark:text-amber-400" : "text-text-muted"}`}
+                                title={translate("Auto-removes after 5 minutes idle")}
+                              >
+                                {formatCountdown(remainingMs)}
+                              </span>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => handleDismissSession(session)}
+                              disabled={Boolean(dismissingIds[session.id])}
+                              className="p-0.5 rounded hover:bg-black/10 dark:hover:bg-white/10 text-text-muted hover:text-text-main disabled:opacity-50"
+                              aria-label="Remove idle session"
+                              title={translate("Remove")}
+                            >
+                              <span className="material-symbols-outlined text-[13px] leading-none">close</span>
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 text-[10px] text-text-muted">
+                      <span className="inline-flex items-center gap-0.5 tabular-nums">
+                        <span>{session.requests}</span>
+                        <span>{translate("turns")}</span>
+                      </span>
+                      {session.retries > 0 && (
+                        <>
+                          <span>·</span>
+                          <span className="inline-flex items-center gap-0.5 tabular-nums text-amber-600 dark:text-amber-400">
+                            <span>{session.retries}</span>
+                            <span>{translate("retries")}</span>
+                          </span>
+                        </>
+                      )}
+                      {!isActive && (
+                        <>
+                          <span>·</span>
+                          <span className="font-mono truncate max-w-[150px]" title={session.lastModel}>
+                            {session.lastModel}
+                          </span>
+                          {!providerFilter && session.lastProvider && (
+                            <>
+                              <span>·</span>
+                              <span>{getProviderLabel(session.lastProvider)}</span>
+                            </>
+                          )}
+                        </>
+                      )}
+                    </div>
+
+                    {isActive && !isCollapsed && sessionItems.length > 0 && (
+                      <div className="mt-1.5 pt-1 border-t border-border/40 divide-y divide-border/30">
+                        {sessionItems.map((item, idx) => (
+                          <ActiveRequestRow
+                            key={item.id || `${item.provider}-${item.model}-${item.connectionId || idx}`}
+                            item={item}
+                            now={now}
+                            providerFilter={providerFilter}
+                            pendingIds={pendingIds}
+                            onInterrupt={handleInterrupt}
+                            compact
+                          />
+                        ))}
+                      </div>
                     )}
                   </div>
-                </div>
+                );
+              })}
+            </div>
+          )}
 
-                <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[10px] text-text-muted">
-                  {!providerFilter && <span>{getProviderLabel(item.provider)}</span>}
-                  {!providerFilter && item.account && <span>·</span>}
-                  {item.account && <span className="truncate max-w-[140px]" title={item.account}>{item.account}</span>}
-                  {typeof item.stream === "boolean" && (
-                    <>
-                      <span>·</span>
-                      <span>{item.stream ? "STREAM" : "JSON"}</span>
-                    </>
-                  )}
-                  {item.msgCount > 0 && (
-                    <>
-                      <span>·</span>
-                      <span className="inline-flex items-center gap-0.5 tabular-nums">
-                        <span>{item.msgCount}</span>
-                        <span>{translate("msgs")}</span>
-                      </span>
-                    </>
-                  )}
-                  {item.toolCount > 0 && (
-                    <>
-                      <span>·</span>
-                      <span className="inline-flex items-center gap-0.5 tabular-nums">
-                        <span>{item.toolCount}</span>
-                        <span>{translate("tools")}</span>
-                      </span>
-                    </>
-                  )}
-                  {tokenLabel && (
-                    <>
-                      <span>·</span>
-                      <span className="tabular-nums">~{tokenLabel} tok</span>
-                    </>
-                  )}
-                  {item.imageCount > 0 && (
-                    <>
-                      <span>·</span>
-                      <span className="tabular-nums">{item.imageCount} img</span>
-                    </>
-                  )}
-                  {ttftMs != null && (
-                    <>
-                      <span>·</span>
-                      <span className="tabular-nums text-emerald-600 dark:text-emerald-400">TTFT {formatTtft(ttftMs)}</span>
-                    </>
-                  )}
-                  {item.endpoint && (
-                    <>
-                      <span>·</span>
-                      <span className="font-mono truncate max-w-[130px]" title={item.endpoint}>{item.endpoint}</span>
-                    </>
-                  )}
+          {ungroupedItems.length > 0 && (
+            <div className="pt-1">
+              {visibleSessions.length > 0 && (
+                <div className="text-[10px] font-semibold text-text-muted uppercase tracking-wide px-0.5 mb-1">
+                  {translate("Other Active Requests")}
                 </div>
-
-                {item.contextPreview && (
-                  <div
-                    className="rounded-[8px] bg-black/[0.03] dark:bg-white/[0.05] px-2 py-1 text-[10px] text-text-muted truncate"
-                    title={item.contextPreview}
-                  >
-                    {item.contextPreview}
-                  </div>
-                )}
+              )}
+              <div className="divide-y divide-border/40">
+                {ungroupedItems.map((item, idx) => (
+                  <ActiveRequestRow
+                    key={item.id || `${item.provider}-${item.model}-${item.connectionId || idx}`}
+                    item={item}
+                    now={now}
+                    providerFilter={providerFilter}
+                    pendingIds={pendingIds}
+                    onInterrupt={handleInterrupt}
+                  />
+                ))}
               </div>
-            );
-          })}
+            </div>
+          )}
         </div>
       )}
 
@@ -344,6 +592,7 @@ ConcurrencyPopover.propTypes = {
   streaming: PropTypes.number.isRequired,
   providers: PropTypes.array.isRequired,
   items: PropTypes.array.isRequired,
+  sessions: PropTypes.array.isRequired,
   providerFilter: PropTypes.string,
   onClose: PropTypes.func.isRequired,
 };
@@ -376,6 +625,7 @@ export default function ConcurrencyIndicator() {
   const streaming = useConcurrencyStore((s) => s.streaming);
   const providers = useConcurrencyStore((s) => s.providers);
   const items = useConcurrencyStore((s) => s.items);
+  const sessions = useConcurrencyStore((s) => s.sessions);
 
   const [open, setOpen] = useState(false);
   const containerRef = useRef(null);
@@ -416,6 +666,7 @@ export default function ConcurrencyIndicator() {
           streaming={streaming}
           providers={providers}
           items={items}
+          sessions={sessions}
           onClose={() => setOpen(false)}
         />
       )}
@@ -428,6 +679,7 @@ export function ProviderConcurrencyBadge({ providerId }) {
   const connected = useConcurrencyStore((s) => s.connected);
   const providers = useConcurrencyStore((s) => s.providers);
   const items = useConcurrencyStore((s) => s.items);
+  const sessions = useConcurrencyStore((s) => s.sessions);
 
   const [open, setOpen] = useState(false);
   const containerRef = useRef(null);
@@ -473,6 +725,7 @@ export function ProviderConcurrencyBadge({ providerId }) {
           streaming={streaming}
           providers={providers}
           items={items}
+          sessions={sessions}
           providerFilter={providerId}
           onClose={() => setOpen(false)}
         />

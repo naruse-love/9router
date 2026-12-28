@@ -1551,5 +1551,11 @@
   "Interrupt upstream and rotate to next key while keeping client waiting": "中止当前上游请求，保持客户端连接并自动轮换下一密钥重连",
   "Abort this upstream stream (output has already started)": "已开始向客户端输出，点击将终止当前上游流（避免输出拼接错乱）",
   "msgs": "条消息",
-  "tools": "工具"
+  "tools": "工具",
+  "Pinned Sessions": "固定会话",
+  "Session": "会话",
+  "turns": "轮",
+  "retries": "重试",
+  "Other Active Requests": "其他活跃请求",
+  "Auto-removes after 5 minutes idle": "空闲 5 分钟后自动移除"
 }

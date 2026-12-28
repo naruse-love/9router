@@ -1,8 +1,18 @@
 // Lightweight, secret-free summary of an active chat request for the live concurrency UI.
+import crypto from "node:crypto";
+import { extractClientSessionId } from "../../utils/sessionManager.js";
 
 const DATA_URL_RE = /^data:[^;]+;base64,/i;
 const MAX_PREVIEW_CHARS = 100;
+const MAX_SESSION_NAME_CHARS = 32;
+const MAX_SESSION_FULL_NAME_CHARS = 120;
+const HASH_INPUT_CAP_CHARS = 4000;
+const ASSISTANT_HASH_CAP_CHARS = 50;
 const BASE64_MIN_LEN = 2000;
+
+function sha16(text) {
+  return crypto.createHash("sha256").update(text).digest("hex").slice(0, 16);
+}
 
 function isLikelyBase64(str) {
   if (str.length >= BASE64_MIN_LEN && !/\s/.test(str.slice(0, 200))) return true;
@@ -13,11 +23,15 @@ function cleanPreviewText(str) {
   return str.replace(/[\x00-\x1f\x7f]/g, " ").replace(/\s+/g, " ").trim();
 }
 
-function truncatePreview(str) {
+function truncateText(str, maxChars) {
   const cleaned = cleanPreviewText(str);
   if (!cleaned) return "";
-  if (cleaned.length <= MAX_PREVIEW_CHARS) return cleaned;
-  return `${cleaned.slice(0, MAX_PREVIEW_CHARS)}…`;
+  if (cleaned.length <= maxChars) return cleaned;
+  return `${cleaned.slice(0, maxChars)}…`;
+}
+
+function truncatePreview(str) {
+  return truncateText(str, MAX_PREVIEW_CHARS);
 }
 
 function walkContent(value, stats, depth = 0) {
@@ -89,6 +103,15 @@ function isUserRole(msg) {
   return role === "user";
 }
 
+function isAssistantRole(msg) {
+  const role = typeof msg?.role === "string" ? msg.role.toLowerCase() : "";
+  return role === "assistant" || role === "model";
+}
+
+function normalizeForHash(str, maxChars = HASH_INPUT_CAP_CHARS) {
+  return cleanPreviewText(str).toLowerCase().slice(0, maxChars);
+}
+
 function countToolChars(tools) {
   if (!Array.isArray(tools) || !tools.length) return 0;
   try {
@@ -100,6 +123,7 @@ function countToolChars(tools) {
 
 export function summarizeRequestContext({ translatedBody, body, clientRawRequest, stream = true, attempt = 1 } = {}) {
   const src = translatedBody || body || {};
+  const rawBody = body || clientRawRequest?.body || src;
   const list = Array.isArray(src.messages)
     ? src.messages
     : Array.isArray(src.input)
@@ -120,6 +144,8 @@ export function summarizeRequestContext({ translatedBody, body, clientRawRequest
   if (src.systemInstruction !== undefined) walkContent(src.systemInstruction, stats);
   if (src.request?.systemInstruction !== undefined) walkContent(src.request.systemInstruction, stats);
 
+  let firstUserText = "";
+  let firstAssistantText = "";
   let lastUserPreview = "";
   let lastAnyPreview = "";
 
@@ -130,7 +156,12 @@ export function summarizeRequestContext({ translatedBody, body, clientRawRequest
       const cleaned = cleanPreviewText(msgText);
       if (cleaned) {
         lastAnyPreview = cleaned;
-        if (isUserRole(msg)) lastUserPreview = cleaned;
+        if (isUserRole(msg)) {
+          if (!firstUserText) firstUserText = cleaned;
+          lastUserPreview = cleaned;
+        } else if (isAssistantRole(msg) && !firstAssistantText) {
+          firstAssistantText = cleaned;
+        }
       }
     }
     if (Array.isArray(msg?.tool_calls)) {
@@ -148,6 +179,16 @@ export function summarizeRequestContext({ translatedBody, body, clientRawRequest
   const endpoint = typeof clientRawRequest?.endpoint === "string" ? clientRawRequest.endpoint : null;
   const clientModel = typeof clientRawRequest?.body?.model === "string" ? clientRawRequest.body.model : null;
 
+  // Hybrid session recognition: explicit conversation id first, else first user + first assistant(50).
+  const rawExplicitSession = extractClientSessionId(clientRawRequest?.headers, rawBody, "", true);
+  const explicitSessionHash = rawExplicitSession ? sha16(rawExplicitSession) : null;
+  const normalizedFirstUser = firstUserText ? normalizeForHash(firstUserText) : "";
+  const normalizedFirstAssistant = firstAssistantText ? normalizeForHash(firstAssistantText, ASSISTANT_HASH_CAP_CHARS) : "";
+  const firstUserHash = normalizedFirstUser ? sha16(normalizedFirstUser) : null;
+  const firstAssistantHash = normalizedFirstAssistant ? sha16(normalizedFirstAssistant) : null;
+  const sessionName = truncateText(firstUserText, MAX_SESSION_NAME_CHARS) || null;
+  const sessionFullName = truncateText(firstUserText, MAX_SESSION_FULL_NAME_CHARS) || null;
+
   return {
     msgCount: list.length,
     toolCount: tools.length,
@@ -159,5 +200,14 @@ export function summarizeRequestContext({ translatedBody, body, clientRawRequest
     ...(endpoint ? { endpoint } : {}),
     ...(clientModel ? { clientModel } : {}),
     ...(preview ? { contextPreview: preview } : {}),
+    ...(explicitSessionHash || firstUserHash ? {
+      sessionInfo: {
+        explicitKey: explicitSessionHash ? `cid:${explicitSessionHash}` : null,
+        firstUserHash,
+        firstAssistantHash,
+        name: sessionName,
+        fullName: sessionFullName,
+      },
+    } : {}),
   };
 }

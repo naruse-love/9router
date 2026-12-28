@@ -14,6 +14,8 @@ beforeEach(async () => {
   vi.stubGlobal("_dbAdapter", undefined);
   vi.stubGlobal("_pendingRequests", undefined);
   vi.stubGlobal("_pendingGroups", undefined);
+  vi.stubGlobal("_pinnedSessions", undefined);
+  vi.stubGlobal("_pinnedSessionCleanup", undefined);
   vi.stubGlobal("_pendingReqSeq", 0);
   vi.stubGlobal("_connectionMapCache", undefined);
   vi.stubGlobal("_statsEmitter", undefined);
@@ -24,7 +26,9 @@ beforeEach(async () => {
 });
 
 afterEach(() => {
+  if (global._pinnedSessionCleanup?.timer) clearTimeout(global._pinnedSessionCleanup.timer);
   global._dbAdapter?.instance?.close?.();
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
   fs.rmSync(tempDir, { recursive: true, force: true });
@@ -273,5 +277,135 @@ describe("Live concurrency tracking", () => {
 
     abortController.abort();
     req.finish();
+  });
+
+  it("pins sessions by explicit id without leaking raw id and keeps first user prefix as name", async () => {
+    const rawSid = "secret-session-uuid-99999";
+    const meta1 = summarizeRequestContext({
+      translatedBody: { messages: [{ role: "user", content: "First user message that is definitely longer than thirty-two characters total" }] },
+      clientRawRequest: { headers: { "x-claude-code-session-id": rawSid }, endpoint: "/v1/messages", body: { model: "claude" } },
+      stream: true,
+      attempt: 1,
+    });
+    const meta2 = summarizeRequestContext({
+      translatedBody: { messages: [{ role: "user", content: "Later message after compaction" }] },
+      clientRawRequest: { headers: { "x-claude-code-session-id": rawSid }, endpoint: "/v1/messages", body: { model: "claude" } },
+      stream: true,
+      attempt: 2,
+    });
+
+    const r1 = db.trackPendingRequest("claude-sonnet", "anthropic", "c1", true, false, { meta: meta1 });
+    r1.finish();
+    const r2 = db.trackPendingRequest("claude-sonnet", "anthropic", "c2", true, false, { meta: meta2 });
+
+    const active = await db.getActiveConcurrency();
+    expect(active.sessions).toHaveLength(1);
+    expect(JSON.stringify(active)).not.toContain(rawSid);
+    expect(active.sessions[0]).toMatchObject({
+      activeCount: 1,
+      requests: 1,
+      retries: 1,
+      expiresAt: null,
+    });
+    expect(active.sessions[0].name.length).toBeLessThanOrEqual(33); // 32 chars + ellipsis
+    expect(active.sessions[0].name.startsWith("First user message")).toBe(true);
+    r2.finish();
+  });
+
+  it("promotes turn-1 session to turn-2 and splits colliding '你好' chats by first assistant reply", async () => {
+    const t1 = summarizeRequestContext({
+      translatedBody: { messages: [{ role: "user", content: "你好" }] },
+      stream: true,
+      attempt: 1,
+    });
+    const r1 = db.trackPendingRequest("m1", "nvidia", "k1", true, false, { meta: t1 });
+    r1.finish();
+
+    const t2ChatA = summarizeRequestContext({
+      translatedBody: {
+        messages: [
+          { role: "user", content: "你好" },
+          { role: "assistant", content: "你好！这是会话A的独特回复内容，用来区分不同的对话。" },
+          { role: "user", content: "帮我写脚本" },
+        ],
+      },
+      stream: true,
+      attempt: 1,
+    });
+    const r2 = db.trackPendingRequest("m1", "nvidia", "k2", true, false, { meta: t2ChatA });
+    r2.finish();
+
+    let active = await db.getActiveConcurrency();
+    expect(active.sessions).toHaveLength(1);
+    expect(active.sessions[0]).toMatchObject({ name: "你好", requests: 2 });
+
+    const t2ChatB = summarizeRequestContext({
+      translatedBody: {
+        messages: [
+          { role: "user", content: "你好" },
+          { role: "assistant", content: "欢迎使用！这是会话B的完全不同的回复文本。" },
+          { role: "user", content: "翻译这段话" },
+        ],
+      },
+      stream: true,
+      attempt: 1,
+    });
+    const r3 = db.trackPendingRequest("m1", "nvidia", "k3", true, false, { meta: t2ChatB });
+    r3.finish();
+
+    active = await db.getActiveConcurrency();
+    expect(active.sessions).toHaveLength(2);
+    expect(active.sessions.every((s) => s.name === "你好")).toBe(true);
+  });
+
+  it("never expires active sessions, expires idle sessions after 5 minutes, and validates dismiss route", async () => {
+    vi.useFakeTimers();
+    const base = new Date("2026-12-28T10:00:00Z").getTime();
+    vi.setSystemTime(base);
+
+    const meta = summarizeRequestContext({
+      translatedBody: { messages: [{ role: "user", content: "Long running task" }] },
+      stream: true,
+      attempt: 1,
+    });
+    const r1 = db.trackPendingRequest("m1", "nvidia", "k1", true, false, { meta });
+
+    // Even after 10 minutes, an active session stays pinned.
+    vi.setSystemTime(base + 10 * 60 * 1000);
+    let active = await db.getActiveConcurrency();
+    expect(active.sessions).toHaveLength(1);
+    expect(active.sessions[0].expiresAt).toBeNull();
+
+    // Cannot dismiss while active.
+    const { POST } = await import("@/app/api/usage/active/sessions/dismiss/route.js");
+    const makeDismiss = (body) => new Request("http://localhost:20128/api/usage/active/sessions/dismiss", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    expect((await POST(makeDismiss({}))).status).toBe(400);
+    expect((await POST(makeDismiss({ id: "missing" }))).status).toBe(404);
+    expect((await POST(makeDismiss({ id: active.sessions[0].id }))).status).toBe(409);
+
+    // Finishing starts the 5-minute idle countdown.
+    r1.finish();
+    active = await db.getActiveConcurrency();
+    expect(active.sessions).toHaveLength(1);
+    expect(active.sessions[0].expiresAt).toBe(base + 15 * 60 * 1000);
+
+    // Still visible at 4m 59s idle.
+    vi.setSystemTime(base + 14 * 60 * 1000 + 59 * 1000);
+    expect((await db.getActiveConcurrency()).sessions).toHaveLength(1);
+
+    // Gone after 5m idle.
+    vi.advanceTimersByTime(2000);
+    expect((await db.getActiveConcurrency()).sessions).toHaveLength(0);
+
+    // Manual dismiss works on idle sessions.
+    const r2 = db.trackPendingRequest("m1", "nvidia", "k1", true, false, { meta });
+    r2.finish();
+    const sId = (await db.getActiveConcurrency()).sessions[0].id;
+    expect((await POST(makeDismiss({ id: sId }))).status).toBe(200);
+    expect((await db.getActiveConcurrency()).sessions).toHaveLength(0);
   });
 });
