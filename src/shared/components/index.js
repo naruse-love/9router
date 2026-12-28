@@ -39,6 +39,7 @@ export { default as Tooltip } from "./Tooltip";
 export { default as ProviderInfoCard } from "./ProviderInfoCard";
 export { default as CapacityBadges } from "./CapacityBadges";
 export { default as SmartPolicyModal } from "./SmartPolicyModal";
+export { default as ConcurrencyIndicator, ProviderConcurrencyBadge } from "./ConcurrencyIndicator";
 
 // Layouts
 export * from "./layouts";

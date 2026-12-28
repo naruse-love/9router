@@ -168,18 +168,95 @@ export function getActiveProviders() {
   return [...providers];
 }
 
+export function getConcurrencySnapshot() {
+  let total = 0;
+  let posting = 0;
+  let streaming = 0;
+  const byProvider = {};
+
+  for (const group of pendingGroups.values()) {
+    if (!group.requests.size) continue;
+    const provider = group.provider || "unknown";
+    const pKey = provider.toLowerCase();
+    const pEntry = byProvider[pKey] ??= { provider, total: 0, posting: 0, streaming: 0 };
+
+    for (const entry of group.requests) {
+      total++;
+      pEntry.total++;
+      const isStreaming = typeof entry === "object" && entry?.phase === "streaming";
+      if (isStreaming) {
+        streaming++;
+        pEntry.streaming++;
+      } else {
+        posting++;
+        pEntry.posting++;
+      }
+    }
+  }
+
+  const providers = Object.values(byProvider)
+    .filter((p) => p.total > 0)
+    .sort((a, b) => b.total - a.total || a.provider.localeCompare(b.provider));
+
+  return { total, posting, streaming, providers };
+}
+
+export async function getActiveConcurrency(limit = 100) {
+  const snapshot = getConcurrencySnapshot();
+  if (snapshot.total === 0) return { ...snapshot, items: [] };
+
+  const connectionMap = await getConnectionMapCached();
+  const items = [];
+
+  for (const group of pendingGroups.values()) {
+    if (!group.requests.size) continue;
+    let posting = 0;
+    let streaming = 0;
+    let oldestStartedAt = Infinity;
+
+    for (const entry of group.requests) {
+      const isStreaming = typeof entry === "object" && entry?.phase === "streaming";
+      if (isStreaming) streaming++;
+      else posting++;
+      if (typeof entry === "object" && entry?.startedAt && entry.startedAt < oldestStartedAt) {
+        oldestStartedAt = entry.startedAt;
+      }
+    }
+
+    const connectionId = group.connectionId || null;
+    const account = connectionId
+      ? (connectionMap[connectionId] || `Account ${String(connectionId).slice(0, 8)}...`)
+      : null;
+
+    items.push({
+      provider: group.provider || "unknown",
+      model: group.model || "unknown",
+      connectionId,
+      account,
+      total: posting + streaming,
+      posting,
+      streaming,
+      startedAt: Number.isFinite(oldestStartedAt) ? oldestStartedAt : null,
+    });
+  }
+
+  items.sort((a, b) => b.total - a.total || a.provider.localeCompare(b.provider) || a.model.localeCompare(b.model));
+  return { ...snapshot, items: items.slice(0, limit) };
+}
+
 export function trackPendingRequest(model, provider, connectionId, started, error = false) {
   const key = JSON.stringify([connectionId, model, provider]);
   let group = pendingGroups.get(key);
   if (!started) {
     // Legacy callers pair start/stop by account and model, not by handle.
-    const finish = group?.requests.values().next().value;
-    finish?.(error);
+    const first = group?.requests.values().next().value;
+    if (typeof first === "function") first(error);
+    else first?.finish?.(error);
     return;
   }
 
   if (!group) {
-    group = { provider, requests: new Set() };
+    group = { provider, model, connectionId, requests: new Set() };
     pendingGroups.set(key, group);
   }
   const modelKey = provider ? `${model} (${provider})` : model;
@@ -193,8 +270,9 @@ export function trackPendingRequest(model, provider, connectionId, started, erro
     scheduleStatsEvent("pending");
   };
 
+  let entry;
   const finish = (failed = false) => {
-    if (!group.requests.delete(finish)) return;
+    if (!group.requests.delete(entry)) return;
     clearTimeout(timer);
     if (failed && provider) {
       lastErrorProvider.provider = provider.toLowerCase();
@@ -209,15 +287,23 @@ export function trackPendingRequest(model, provider, connectionId, started, erro
       statsEmitter.emit("activity");
     }
   };
+  entry = { phase: "posting", startedAt: Date.now(), finish };
   const timer = setTimeout(finish, PENDING_IDLE_TIMEOUT_MS);
   timer.unref?.();
-  group.requests.add(finish);
+  group.requests.add(entry);
   updateCounts(1);
   if (group.requests.size === 1) statsEmitter.emit("activity");
   return {
     finish,
     touch() {
-      if (group.requests.has(finish)) timer.refresh?.();
+      if (group.requests.has(entry)) timer.refresh?.();
+    },
+    markStreaming() {
+      if (!group.requests.has(entry)) return;
+      timer.refresh?.();
+      if (entry.phase === "streaming") return;
+      entry.phase = "streaming";
+      scheduleStatsEvent("pending");
     },
   };
 }

@@ -1535,5 +1535,14 @@
   "Restart failed": "重启失败",
   "Install failed": "安装失败",
   "Failed to start proxy": "启动代理失败",
-  "extras status failed": "获取扩展状态失败"
+  "extras status failed": "获取扩展状态失败",
+  "Live Concurrency": "实时并发",
+  "Concurrent": "并发",
+  "Live": "实时",
+  "Reconnecting...": "重连中...",
+  "Total": "总计",
+  "POST": "POST",
+  "Streaming": "吐字",
+  "No active sessions": "当前无活跃会话",
+  "POST = waiting, Streaming = outputting": "POST = 等待响应，吐字 = 正在输出"
 }

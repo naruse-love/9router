@@ -8,6 +8,7 @@ import ProviderIcon from "@/shared/components/ProviderIcon";
 import HeaderMenu from "@/shared/components/HeaderMenu";
 import HeaderLanguage from "@/shared/components/HeaderLanguage";
 import ThemeToggle from "@/shared/components/ThemeToggle";
+import ConcurrencyIndicator from "@/shared/components/ConcurrencyIndicator";
 import DonateModal from "@/shared/components/DonateModal";
 import { useHeaderSearchStore } from "@/store/headerSearchStore";
 import { useHeaderFilterStore } from "@/store/headerFilterStore";
@@ -329,6 +330,7 @@ export default function Header({ onMenuClick, showMenuButton = true }) {
           )}
           <HeaderFilter />
           <HeaderSearch wrapperClassName="hidden sm:block w-[160px] sm:w-[220px]" />
+          <ConcurrencyIndicator />
           <button
             type="button"
             onClick={() => setDonateOpen(true)}

@@ -15,7 +15,7 @@ function getTimeString() {
  * @param {string} options.provider - Provider name
  * @param {string} options.model - Model name
  */
-export function createStreamController({ onDisconnect, onError, onFinish, onActivity, log, provider, model, reqTag = "" } = {}) {
+export function createStreamController({ onDisconnect, onError, onFinish, onActivity, onStreaming, log, provider, model, reqTag = "" } = {}) {
   const abortController = new AbortController();
   const startTime = Date.now();
   let disconnected = false;
@@ -36,6 +36,7 @@ export function createStreamController({ onDisconnect, onError, onFinish, onActi
 
     isConnected: () => !disconnected,
     onActivity,
+    onStreaming,
 
     // Call when client disconnects
     handleDisconnect: (reason = "client_closed") => {
@@ -237,6 +238,7 @@ export function pipeWithDisconnect(providerResponse, transformStream, streamCont
 
   const upstreamTap = new TransformStream({
     transform(chunk, controller) {
+      if (chunkCount === 0) streamController.onStreaming?.();
       streamController.onActivity?.();
       chunkCount++;
       const sz = chunk?.byteLength || chunk?.length || 0;

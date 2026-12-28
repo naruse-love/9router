@@ -397,6 +397,7 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
     onDisconnect,
     onFinish: trackDone,
     onActivity: pending?.touch,
+    onStreaming: pending?.markStreaming,
     log, provider, model, reqTag
   });
 
