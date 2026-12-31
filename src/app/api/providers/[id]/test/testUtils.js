@@ -123,13 +123,6 @@ const OAUTH_TEST_CONFIG = {
     authPrefix: "Bearer ",
   },
   cline: { refreshable: true },
-  gitlab: {
-    // Test by hitting the GitLab user API — requires api or read_user scope
-    url: "https://gitlab.com/api/v4/user",
-    method: "GET",
-    authHeader: "Authorization",
-    authPrefix: "Bearer ",
-  },
   "codebuddy-cn": { tokenExists: true },
   // codebuddy-intl uses the same JWT token structure as codebuddy-cn
   // (access + refresh token pair, ~1-year expiry) — same test strategy (#4232).
@@ -925,11 +918,7 @@ async function testApiKeyConnection(connection, effectiveProxy = null) {
       }
       case "opencode": {
         const res = await fetchWithConnectionProxy("https://opencode.ai/zen/v1/models", {
-          headers: {
-            Authorization: "Bearer public",
-            "User-Agent": "opencode/dev/0.0.0-dev-202610272228/opencode",
-            "x-opencode-client": "opencode",
-          },
+          headers: { Authorization: "Bearer public", "User-Agent": "opencode/1.18.31" },
         }, effectiveProxy);
         return { valid: res.ok, error: res.ok ? null : "OpenCode free tier unavailable" };
       }

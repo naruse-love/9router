@@ -204,19 +204,19 @@ describe("OpenCode Free Executor Session Resolution", () => {
 });
 
 describe("OpenCode Free User-Agent Validation", () => {
-  it("defaults User-Agent to the v2 opencode fingerprint for non-opencode downstream clients", () => {
+  it("defaults User-Agent to the v2 CLI form for non-opencode downstream clients", () => {
     const executor = getExecutor("opencode");
     const headersNoUa = executor.buildHeaders({});
-    expect(headersNoUa["User-Agent"]).toBe("opencode/dev/0.0.0-dev-202610272228/opencode");
+    expect(headersNoUa["User-Agent"]).toBe("opencode/latest/2.7.0/cli");
 
     const headersClaude = executor.buildHeaders({ rawHeaders: { "user-agent": "Claude-Code/1.0" } });
-    expect(headersClaude["User-Agent"]).toBe("opencode/dev/0.0.0-dev-202610272228/opencode");
+    expect(headersClaude["User-Agent"]).toBe("opencode/latest/2.7.0/cli");
   });
 
   it("replaces v1-style opencode User-Agents, which upstream now rejects with 403", () => {
     const executor = getExecutor("opencode");
     for (const ua of ["opencode", "opencode/1.15.0", "opencode/1.18.31 ai-sdk/provider-utils/4.0.40 runtime/bun/1.3.14"]) {
-      expect(executor.buildHeaders({ rawHeaders: { "user-agent": ua } })["User-Agent"]).toBe("opencode/dev/0.0.0-dev-202610272228/opencode");
+      expect(executor.buildHeaders({ rawHeaders: { "user-agent": ua } })["User-Agent"]).toBe("opencode/latest/2.7.0/cli");
     }
   });
 
@@ -224,12 +224,9 @@ describe("OpenCode Free User-Agent Validation", () => {
     const executor = getExecutor("opencode");
     const headers = executor.buildHeaders({ rawHeaders: { "user-agent": "opencode/latest/2.0.29/desktop" } });
     expect(headers["User-Agent"]).toBe("opencode/latest/2.0.29/desktop");
-
-    const devHeaders = executor.buildHeaders({ rawHeaders: { "user-agent": "opencode/dev/0.0.0-dev-202610272228/opencode" } });
-    expect(devHeaders["User-Agent"]).toBe("opencode/dev/0.0.0-dev-202610272228/opencode");
   });
 
-  it("sends the v2 session, 40-hex project, and req_ request headers (replacing legacy msg_ requests)", () => {
+  it("sends the v2 session headers and never x-opencode-request", () => {
     const executor = getExecutor("opencode");
     const headers = executor.buildHeaders({
       rawHeaders: { "x-opencode-request": "msg_0ae8d9cd3001swxaFbM248jcIF" },
@@ -239,9 +236,8 @@ describe("OpenCode Free User-Agent Validation", () => {
     expect(headers["x-opencode-session-id"]).toBe(session);
     expect(headers["x-session-affinity"]).toBe(session);
     expect(headers["x-session-id"]).toBe(session);
-    expect(headers["x-opencode-client"]).toBe("opencode");
-    expect(headers["x-opencode-project"]).toMatch(/^[0-9a-f]{40}$/);
-    expect(headers["x-opencode-request"]).toMatch(/^req_[0-9a-f]{24}$/);
+    expect(headers["x-opencode-client"]).toBe("cli");
+    expect("x-opencode-request" in headers).toBe(false);
   });
 });
 
@@ -317,9 +313,8 @@ describe("OpenCode Stable Session Reuse (429 follow-up)", () => {
         { type: "function", function: { name: "Read", description: "Claude Code tool" } },
       ],
       tool_choice: "auto",
-    }, true, { _opencodeSession: "ses_0123456789abABCDEFGHIJKLMN" });
+    });
     expect(chatWithTools.tool_choice).toBe("auto");
-    expect(chatWithTools.prompt_cache_key).toBe("ses_0123456789abABCDEFGHIJKLMN");
     // `Read` cannot carry the core schema, so it travels under `read_client`
     // while the exact core definitions are appended.
     expect(chatWithTools.tools.map((t) => t.function?.name)).toEqual(["Bash", "read_client", "edit", "glob", "grep", "read", "shell"]);
